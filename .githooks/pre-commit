@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Apache-2.0 · (c) Rodrigo Vicente - TeamX Agency
+# Installed by Milpa Greenhouse family gates kit (decisions/0645).
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if ! php scripts/gates/verify-commit-identity.php >/dev/null 2>&1; then
+  php scripts/gates/verify-commit-identity.php >&2
+  echo "BLOCKED: commits must be authored rodrigo@teamx.agency." >&2
+  exit 1
+fi
+php scripts/gates/verify-code-style.php >/tmp/milpa-code-style.out 2>&1
+case $? in
+  0) ;;
+  2)
+    cat /tmp/milpa-code-style.out >&2
+    echo "pre-commit: code style NOT measured; continuing (CI judges it)." >&2
+    ;;
+  *)
+    cat /tmp/milpa-code-style.out >&2
+    echo "BLOCKED: a staged PHP file does not meet the family standard (.php-cs-fixer.dist.php)." >&2
+    exit 1
+    ;;
+esac
+
+if ! php scripts/gates/verify-strict-types.php >/dev/null; then
+  php scripts/gates/verify-strict-types.php >&2
+  echo "BLOCKED: a live PHP file omits declare(strict_types=1);." >&2
+  exit 1
+fi
+
+if ! php scripts/gates/verify-license-headers.php >/dev/null; then
+  php scripts/gates/verify-license-headers.php >&2
+  echo "BLOCKED: a live artifact is missing Apache-2.0 or canonical copyright attribution." >&2
+  exit 1
+fi
+if ! php scripts/gates/verify-hook-ci-parity.php >/dev/null; then
+  php scripts/gates/verify-hook-ci-parity.php >&2
+  echo "BLOCKED: pre-commit and scripts/ci/run-gates.sh drifted." >&2
+  exit 1
+fi

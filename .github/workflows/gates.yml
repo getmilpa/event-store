@@ -1,0 +1,29 @@
+# Apache-2.0 · (c) Rodrigo Vicente - TeamX Agency
+# Installed by Milpa Greenhouse family gates kit (decisions/0645).
+name: Family Gates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: '8.3'
+
+      - name: Run deterministic family gates
+        env:
+          MILPA_IDENTITY_RANGE: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
+        run: bash scripts/ci/run-gates.sh
