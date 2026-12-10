@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Apache-2.0 · (c) Rodrigo Vicente - TeamX Agency
+# Installed by Milpa Greenhouse family gates kit (decisions/0645).
+set -euo pipefail
+
+MSG_FILE="${1:-}"
+[ -n "$MSG_FILE" ] && [ -f "$MSG_FILE" ] || exit 0
+
+if grep -Eqi '(Co-Authored-By:.*(Claude|Anthropic)|Generated with.*Claude|noreply@anthropic\.com)' "$MSG_FILE"; then
+  echo "BLOCKED: assistant attribution is forbidden in commit messages." >&2
+  exit 1
+fi
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+if [ -f "$ROOT/scripts/gates/verify-commit-message.php" ]; then
+  if ! php "$ROOT/scripts/gates/verify-commit-message.php" --file="$MSG_FILE"; then
+    echo "BLOCKED: commit subject must be in English with a documented prefix." >&2
+    exit 1
+  fi
+fi
