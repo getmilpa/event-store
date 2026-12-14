@@ -62,7 +62,8 @@ const MSG_PREFIX_PATTERN = '/^(?:'
     . '|(?:fixup|squash)!\s+\S'
     . ')/';
 
-const MSG_EXEMPT_PATTERN = '/^(?:Merge\s+(?:pull request|branch)\b|Revert\s+"|(?:fixup|squash)!\s+)/';
+const MSG_LOCAL_EXEMPT_PATTERN = '/^(?:Merge\s+(?:pull request|branch)\b|Revert\s+"|(?:fixup|squash)!\s+)/';
+const MSG_CI_DISALLOWED_EXEMPT_PATTERN = '/^(?:Merge\s+(?:pull request|branch)\b|(?:fixup|squash)!\s+)/';
 
 const MSG_SPANISH_CHARS_PATTERN = '/[áéíóúñüÁÉÍÓÚÑÜ¿¡]/u';
 
@@ -72,6 +73,23 @@ const MSG_SPANISH_WORDS_PATTERN = '/\b(?:'
     . 'cierra|cerrar|mide|medir|verifica|verificar|publica|publicar|fusiona|fusionar|cambia|cambiar|'
     . 'nuevo|nueva|nuevos|nuevas|regla|reglas|compuerta|compuertas|prueba|pruebas|evidencia|decisión|casa|ensayo|puerta'
     . ')\b/iu';
+
+/**
+ * Co-author addresses admitted by this house (aligned with `milpa/devtools` MessageGate + family bots).
+ */
+const MSG_ADMITTED_COAUTHORS = [
+    'rodrigo@teamx.agency',
+    '41898282+github-actions[bot]@users.noreply.github.com',
+    '49699333+dependabot[bot]@users.noreply.github.com',
+    '55107282+release-please[bot]@users.noreply.github.com',
+    '29139614+renovate[bot]@users.noreply.github.com',
+];
+
+/** Generator link targets admitted by this house (aligned with `milpa/devtools` MessageGate). */
+const MSG_ADMITTED_GENERATORS = [
+    'github.com/googleapis/release-please',
+    'mend.io/renovate',
+];
 
 $options = [];
 foreach (\array_slice($argv, 1) as $argument) {
@@ -101,10 +119,11 @@ if (\array_key_exists('git-dir', $options) && $mode !== 'range') {
 }
 
 /**
- * Extract the subject line from a raw commit message file (stripping `#` comments and git scissor lines).
+ * Clean a raw commit message file by stripping `#` comment lines and anything below git's scissor line.
  */
-function subjectFromFile(string $contents): string
+function cleanMessageFromFile(string $contents): string
 {
+    $kept = [];
     foreach (preg_split('/\R/', $contents) ?: [] as $line) {
         if (str_starts_with($line, '# ------------------------ >8 ------------------------')) {
             break;
@@ -112,6 +131,18 @@ function subjectFromFile(string $contents): string
         if (str_starts_with(ltrim($line), '#')) {
             continue;
         }
+        $kept[] = $line;
+    }
+
+    return implode("\n", $kept);
+}
+
+/**
+ * Extract the subject line from a cleaned commit message.
+ */
+function subjectFromMessage(string $message): string
+{
+    foreach (preg_split('/\R/', $message) ?: [] as $line) {
         $trimmed = trim($line);
         if ($trimmed !== '') {
             return $trimmed;
@@ -122,17 +153,106 @@ function subjectFromFile(string $contents): string
 }
 
 /**
+ * Strip conventional prefix from a subject so `fix: Generated with ...` is caught too.
+ */
+function withoutConventionalPrefix(string $subject): string
+{
+    return preg_replace('/^\s*[a-z+]+(?:\([^)]*\))?!?:\s*/i', '', $subject) ?? $subject;
+}
+
+/**
+ * Whether a link target belongs to a generator admitted by the house.
+ */
+function isAdmittedGenerator(string $target): bool
+{
+    $target = strtolower(preg_replace('~^www\.~i', '', $target) ?? $target);
+    foreach (MSG_ADMITTED_GENERATORS as $admitted) {
+        if ($target === $admitted || str_starts_with($target, $admitted . '/') || str_starts_with($target, $admitted . '#')) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Attribution, generator signature, and session reference checks (full parity with MessageGate).
+ * Never repeats the offending line content in output.
+ *
+ * @return list<string>
+ */
+function attributionProblems(string $message): array
+{
+    $problems = [];
+    $lines = preg_split('/\r\n|\r|\n/', $message) ?: [];
+
+    foreach ($lines as $index => $rawLine) {
+        $number = $index + 1;
+        $line = str_replace("\u{00A0}", ' ', $rawLine);
+
+        if (preg_match_all('/co-authored-by\s*:(.*?)(?=co-authored-by\s*:|$)/i', $line, $trailers) > 0) {
+            foreach ($trailers[1] as $named) {
+                $address = preg_match('/<\s*([^<>\s]+)\s*>/', $named, $m) === 1 ? strtolower($m[1]) : '';
+                if (! \in_array($address, MSG_ADMITTED_COAUTHORS, true)) {
+                    $problems[] = "line {$number}: co-author trailer for an identity this house does not list";
+                    break;
+                }
+            }
+        }
+
+        $candidate = $index === 0 ? withoutConventionalPrefix($line) : $line;
+        $links = preg_match_all('~generated[\s-]+(?:with|by)\s+\[[^\]]*\]\(\s*(?:https?://)?([^)\s]*)~i', $candidate, $linked);
+        if ($links > 0) {
+            foreach ($linked[1] as $target) {
+                if (! isAdmittedGenerator($target)) {
+                    $problems[] = "line {$number}: assistant/generator signature is forbidden in commit messages";
+                    break;
+                }
+            }
+        } elseif (preg_match('/^(?:<[^>]*>|[^A-Za-z0-9<])*(?:Generated|GENERATED)[\s-]+(?i:with|by)\b/', $candidate) === 1) {
+            $problems[] = "line {$number}: assistant/generator signature is forbidden in commit messages";
+        } elseif (preg_match('/noreply@anthropic\.com/i', $line) === 1) {
+            $problems[] = "line {$number}: assistant attribution email is forbidden in commit messages";
+        }
+
+        if (
+            preg_match('/^\s*(?:[A-Za-z0-9_]+-)+session(?:-(?:id|url|link))?\s*:/i', $line) === 1
+            || preg_match('~https?://[^\s<>()\[\]"\'`]*/session[_-][A-Za-z0-9][A-Za-z0-9_-]{7,}~i', $line) === 1
+        ) {
+            $problems[] = "line {$number}: session trailer or session link is forbidden in commit messages";
+        }
+    }
+
+    return $problems;
+}
+
+/**
  * Reasons a commit subject is rejected, or an empty list when valid.
  *
  * @return list<string>
  */
-function subjectProblems(string $subject): array
+function subjectProblems(string $subject, bool $strictCi): array
 {
     if ($subject === '') {
         return ['empty commit subject'];
     }
 
-    if (preg_match(MSG_EXEMPT_PATTERN, $subject) === 1) {
+    if ($strictCi) {
+        if (preg_match(MSG_CI_DISALLOWED_EXEMPT_PATTERN, $subject) === 1) {
+            return ['non-merge commit uses fixup!/squash! or Merge prefix — squash or rewrite before merging'];
+        }
+        if (preg_match('/^Revert\s+"(.+)"$/', $subject, $rev) === 1) {
+            $plain = (string) preg_replace('/`[^`]*`/', ' ', $rev[1]);
+            if (preg_match(MSG_SPANISH_CHARS_PATTERN, $plain) === 1) {
+                return ['commit subject contains Spanish diacritics/punctuation — public commit messages must be in English'];
+            }
+            if (preg_match(MSG_SPANISH_WORDS_PATTERN, $plain, $match) === 1) {
+                return ["commit subject contains Spanish word «{$match[0]}» — public commit messages must be in English"];
+            }
+
+            return [];
+        }
+    } elseif (preg_match(MSG_LOCAL_EXEMPT_PATTERN, $subject) === 1) {
         return [];
     }
 
@@ -151,25 +271,65 @@ function subjectProblems(string $subject): array
         $problems[] = "commit subject contains Spanish word «{$match[0]}» — public commit messages must be in English";
     }
 
+    // Prevent backtick-only stuffing like `feat: \`todo en español\`` from emptying the subject description.
+    $descOnly = trim((string) preg_replace('/`[^`]*`/', ' ', withoutConventionalPrefix($subject)));
+    if ($problems === [] && str_contains($subject, '`') && preg_match('/[A-Za-z]/', $descOnly) !== 1) {
+        $problems[] = 'commit subject description cannot live entirely inside backticks — explain the change in English';
+    }
+
     return $problems;
 }
 
 /**
- * Run a git command without lazy-fetching missing objects.
+ * Run a git command without lazy-fetching missing objects, preserving raw stdout.
  *
- * @return array{code: int, lines: list<string>}
+ * @return array{code: int, raw: string}
  */
-function runGit(string $command): array
+function runGitRaw(string $command): array
 {
-    $lines = [];
-    $code = 0;
-    exec('GIT_NO_LAZY_FETCH=1 ' . $command . ' 2>&1', $lines, $code);
+    $descriptors = [1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+    $proc = proc_open('GIT_NO_LAZY_FETCH=1 ' . $command, $descriptors, $pipes);
+    if (! \is_resource($proc)) {
+        return ['code' => 2, 'raw' => ''];
+    }
+    $raw = (string) stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
 
-    return ['code' => $code, 'lines' => $lines];
+    return ['code' => proc_close($proc), 'raw' => $raw];
 }
 
-/** @var list<array{label: string, subject: string}> */
-$subjects = [];
+/**
+ * Parse `%h%x1f%B%x1e` records returned by git log.
+ *
+ * @return list<array{label: string, subject: string, message: string}>
+ */
+function parseCommitRecords(string $raw): array
+{
+    $entries = [];
+    foreach (explode("\x1e", $raw) as $record) {
+        $record = ltrim($record, "\r\n");
+        if ($record === '') {
+            continue;
+        }
+        [$sha, $body] = array_pad(explode("\x1f", $record, 2), 2, '');
+        $sha = trim($sha);
+        if ($sha === '') {
+            continue;
+        }
+        $entries[] = [
+            'label' => $sha,
+            'subject' => subjectFromMessage($body),
+            'message' => rtrim($body),
+        ];
+    }
+
+    return $entries;
+}
+
+/** @var list<array{label: string, subject: string, message: string}> */
+$entries = [];
+$strictCi = $mode !== 'file';
 
 if ($mode === 'file') {
     $path = $options['file'];
@@ -179,7 +339,12 @@ if ($mode === 'file') {
         exit(2);
     }
 
-    $subjects[] = ['label' => basename($path), 'subject' => subjectFromFile((string) file_get_contents($path))];
+    $cleaned = cleanMessageFromFile((string) file_get_contents($path));
+    $entries[] = [
+        'label' => basename($path),
+        'subject' => subjectFromMessage($cleaned),
+        'message' => $cleaned,
+    ];
 } else {
     $root = rtrim($options['root'] ?? \dirname(__DIR__, 2), '/');
     if ($root === '' || ! is_dir($root)) {
@@ -190,7 +355,7 @@ if ($mode === 'file') {
 
     if ($mode === 'range') {
         $range = $options['range'];
-        if ($range === '' || ! str_contains($range, '..')) {
+        if ($range === '' || str_starts_with($range, '-') || ! str_contains($range, '..')) {
             fwrite(\STDERR, "verify-commit-message: invalid range «{$range}»; expected BASE..HEAD\n");
 
             exit(2);
@@ -207,64 +372,69 @@ if ($mode === 'file') {
             $gitTarget = '--git-dir=' . escapeshellarg($gitDir);
         }
 
-        $res = runGit(\sprintf('git %s log --no-merges --format=%s %s', $gitTarget, escapeshellarg('%h%x09%s'), escapeshellarg($range)));
+        $res = runGitRaw(\sprintf('git %s log --no-merges --format=%s %s', $gitTarget, escapeshellarg('%h%x1f%B%x1e'), escapeshellarg($range)));
         if ($res['code'] !== 0) {
             fwrite(\STDERR, "verify-commit-message: git could not read range {$range} — not measured\n");
 
             exit(2);
         }
 
-        foreach ($res['lines'] as $line) {
-            if ($line === '') {
-                continue;
-            }
-            [$sha, $subject] = array_pad(explode("\t", $line, 2), 2, '');
-            $subjects[] = ['label' => $sha, 'subject' => trim($subject)];
-        }
+        $entries = parseCommitRecords($res['raw']);
     } else {
-        $res = runGit(\sprintf('git -C %s log -1 --no-merges --format=%s HEAD', escapeshellarg($root), escapeshellarg('%h%x09%s')));
-        if ($res['code'] !== 0) {
+        // Verify HEAD exists; if HEAD itself is a merge commit (has a 2nd parent), skip it cleanly
+        // without walking backwards onto an ancestor commit.
+        $headCheck = runGitRaw(\sprintf('git -C %s rev-parse --verify -q HEAD', escapeshellarg($root)));
+        if ($headCheck['code'] !== 0) {
             fwrite(\STDERR, "verify-commit-message: git could not read HEAD — not measured\n");
 
             exit(2);
         }
-        foreach ($res['lines'] as $line) {
-            if ($line === '') {
-                continue;
+        $isMerge = runGitRaw(\sprintf('git -C %s rev-parse --verify -q HEAD^2', escapeshellarg($root)))['code'] === 0;
+        if (! $isMerge) {
+            $res = runGitRaw(\sprintf('git -C %s log -1 --format=%s HEAD', escapeshellarg($root), escapeshellarg('%h%x1f%B%x1e')));
+            if ($res['code'] !== 0) {
+                fwrite(\STDERR, "verify-commit-message: git could not read HEAD — not measured\n");
+
+                exit(2);
             }
-            [$sha, $subject] = array_pad(explode("\t", $line, 2), 2, '');
-            $subjects[] = ['label' => $sha, 'subject' => trim($subject)];
+            $entries = parseCommitRecords($res['raw']);
         }
     }
 }
 
 $failures = [];
-foreach ($subjects as $entry) {
-    foreach (subjectProblems($entry['subject']) as $why) {
-        $failures[] = [$entry['label'], $entry['subject'], $why];
+foreach ($entries as $entry) {
+    foreach (subjectProblems($entry['subject'], $strictCi) as $why) {
+        $failures[] = [$entry['label'], $entry['subject'], $why, true];
+    }
+    foreach (attributionProblems($entry['message']) as $why) {
+        $failures[] = [$entry['label'], '', $why, false];
     }
 }
 
-printf("COMMIT MESSAGES — English subjects with documented house prefixes (decisions/0644)\n\n");
-printf("  judged %d commit(s) · violations %d\n", \count($subjects), \count($failures));
+printf("COMMIT MESSAGES — English subjects, documented prefixes, and zero assistant attribution (decisions/0644)\n\n");
+printf("  judged %d commit(s) · violations %d\n", \count($entries), \count($failures));
 
-if ($subjects === []) {
+if ($entries === []) {
     printf("\nNOTHING TO JUDGE (merge commit or empty range; merges are skipped).\n");
 
     exit(0);
 }
 
 if ($failures === []) {
-    printf("\nEVERY COMMIT SUBJECT IS IN ENGLISH AND CARRIES A DOCUMENTED PREFIX.\n");
+    printf("\nEVERY COMMIT SUBJECT IS IN ENGLISH, CARRIES A DOCUMENTED PREFIX, AND HAS ZERO ASSISTANT ATTRIBUTION.\n");
 
     exit(0);
 }
 
 printf("\nCOMMIT MESSAGE VIOLATIONS:\n\n");
-foreach ($failures as [$label, $subject, $why]) {
+foreach ($failures as [$label, $subject, $why, $showSubject]) {
     printf("  ✗ %-12s %s\n", $label, $why);
-    printf("               subject: %s\n", $subject);
+    if ($showSubject) {
+        printf("               subject: %s\n", $subject);
+    }
 }
-printf("\nWrite public commit subjects in English with a documented prefix (e.g. feat:, fix:, docs:, chore:, decision:, evidence:).\n");
+printf("\nWrite public commit subjects in English with a documented prefix (e.g. feat:, fix:, docs:, chore:, decision:, evidence:)\n");
+printf("and keep commit messages free of assistant/generator attribution, unlisted Co-Authored-By trailers, or session links.\n");
 
 exit(1);
