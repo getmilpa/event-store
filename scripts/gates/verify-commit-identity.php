@@ -64,6 +64,7 @@ const ALLOWED_AUTOMATION_BOTS = [
     '41898282+github-actions[bot]@users.noreply.github.com',
     '49699333+dependabot[bot]@users.noreply.github.com',
     '55107282+release-please[bot]@users.noreply.github.com',
+    '29139614+renovate[bot]@users.noreply.github.com',
 ];
 
 const USAGE = "usage: php scripts/gates/verify-commit-identity.php [--root=DIR] [--allow-bots] [--head | [--git-dir=DIR] --range=A..B]\n";
@@ -181,8 +182,8 @@ if (\array_key_exists('range', $options) || \array_key_exists('head', $options))
     $judged[] = ['author', emailOf($ident[0])];
 }
 
-$allowedIdentities = $allowBots ? [HOUSE_IDENTITY, ...ALLOWED_AUTOMATION_BOTS] : [HOUSE_IDENTITY];
-$foreign = array_values(array_filter($judged, static fn (array $row): bool => ! \in_array($row[1], $allowedIdentities, true)));
+$allowedIdentities = array_map('strtolower', $allowBots ? [HOUSE_IDENTITY, ...ALLOWED_AUTOMATION_BOTS] : [HOUSE_IDENTITY]);
+$foreign = array_values(array_filter($judged, static fn (array $row): bool => ! \in_array(strtolower($row[1]), $allowedIdentities, true)));
 
 printf("verify-commit-identity · %s · judged %d · foreign %d\n", $subject, \count($judged), \count($foreign));
 
