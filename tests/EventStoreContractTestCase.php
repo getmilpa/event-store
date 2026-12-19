@@ -124,6 +124,26 @@ abstract class EventStoreContractTestCase extends TestCase
         $this->assertSame(['B', 'A'], $store->streams());
     }
 
+    public function testStreamNamesUseExactStringsAndTiedSequencesKeepAppendOrder(): void
+    {
+        $store = $this->createStore();
+        $ids = ['01', '1', '1e0', '+1', '1.0', '', '0'];
+        foreach ($ids as $id) {
+            $store->append(new Event($id, 'first', ['id' => $id], 4));
+        }
+        $store->append(new Event('1', 'second', [], 2));
+        $store->append(new Event('1', 'third', [], 2));
+        $store->append(new Event('1', 'last', [], 4));
+
+        self::assertSame($ids, $store->streams());
+        $all = $store->replayAll();
+        self::assertSame($ids, array_map(static fn (array $events): string => $events[0]->streamId, array_values($all)));
+        self::assertSame(['second', 'third', 'first', 'last'], array_column($all['1'], 'type'));
+        foreach ($ids as $id) {
+            self::assertEquals($store->replay($id), $all[$id]);
+        }
+    }
+
     public function testStreamsIsEmptyForAnEmptyStore(): void
     {
         $store = $this->createStore();

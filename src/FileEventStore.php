@@ -26,16 +26,20 @@ namespace Milpa\EventStore;
  * what was appended since: every call checks that it is still the same file, no shorter, with the
  * same last line, and reads it again from the start when it is not.
  */
-final class FileEventStore implements EventStoreInterface, FirstEventInterface
+final class FileEventStore implements EventStoreInterface, FirstEventInterface, ProjectedReplayInterface
 {
     /** Only a completed read can be shared with the next caller. */
     private ?StreamRead $last = null;
 
     /**
-     * @param string $path path to the JSONL log file; its directory is created on first append if missing
+     * @param string                      $path        path to the JSONL log, created on first append
+     * @param array<string, list<string>> $internLists list fields by event type whose repeated items
+     *                                                 may share memory within one stream and field
      */
-    public function __construct(private readonly string $path)
-    {
+    public function __construct(
+        private readonly string $path,
+        private readonly array $internLists = [],
+    ) {
     }
 
     /**
@@ -117,50 +121,67 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface
      */
     public function streams(): array
     {
-        $ids = [];
-        foreach ($this->readAll() as $event) {
-            if (!in_array($event->streamId, $ids, true)) {
-                $ids[] = $event->streamId;
+        return $this->locked(LOCK_SH, function ($handle): array {
+            $ids = [];
+            foreach ($this->rows($handle) as $row) {
+                $id = Event::fromArray($row)->streamId;
+                // Prefix the key so PHP cannot coerce a numeric string to an integer.
+                $ids[':' . $id] = $id;
             }
-        }
 
-        return $ids;
+            return array_values($ids);
+        }) ?? [];
     }
 
     /**
-     * Every stream replayed in a single pass — see {@see EventStoreInterface::replayAll()}. Reads the
-     * file ONCE and buckets by stream, where a `replay()`-per-stream loop would read it once per
-     * stream.
+     * Every stream replayed in a single pass. Even on a shared reader this leaves the selected
+     * stream's position alone, so switching to a listing never evicts it.
      *
      * @return array<string, list<Event>>
      */
     public function replayAll(): array
     {
-        $byStream = [];
-        foreach ($this->readAll() as $event) {
-            $byStream[$event->streamId][] = $event;
-        }
-
-        foreach ($byStream as &$events) {
-            usort($events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
-        }
-        unset($events);
-
-        return $byStream;
+        return $this->grouped(null);
     }
 
     /**
-     * @return list<Event>
+     * A single stream can reuse the complete shared read. A listing projects one row at a time,
+     * retaining only the data needed by the fold.
+     *
+     * @return array<string, list<Event>>
      */
-    private function readAll(): array
+    public function replayWithoutPayload(string $type, ?string $streamId = null): array
     {
-        return $this->locked(LOCK_SH, function ($handle): array {
-            $events = [];
+        if ($streamId === null) {
+            return $this->grouped($type);
+        }
+        $events = $this->read($streamId, $type)?->events($type) ?? [];
+
+        return $events === [] ? [] : [$streamId => $events];
+    }
+
+    /**
+     * Bucket rows directly in file order. Sorting each bucket is stable, including equal sequences.
+     * The local pool is dropped on return, even when decoding a later line fails.
+     *
+     * @return array<string, list<Event>>
+     */
+    private function grouped(?string $omit): array
+    {
+        return $this->locked(LOCK_SH, function ($handle) use ($omit): array {
+            $payloads = new ReadPayloads($this->internLists);
+            $streams = [];
             foreach ($this->rows($handle) as $row) {
-                $events[] = Event::fromArray($row);
+                $event = $payloads->decode($row, $omit);
+                $streams[$event->streamId][] = $event;
             }
 
-            return $events;
+            foreach ($streams as &$events) {
+                usort($events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
+            }
+            unset($events);
+
+            return $streams;
         }) ?? [];
     }
 
@@ -169,17 +190,24 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface
      * a failed decode must never leave a partly extended cache for another caller. A rejected
      * position restarts on the very same locked handle used to verify it.
      */
-    private function read(?string $streamId): ?StreamRead
+    private function read(?string $streamId, ?string $omit = null): ?StreamRead
     {
-        $result = $this->locked(LOCK_SH, function ($handle) use ($streamId): StreamRead {
+        $result = $this->locked(LOCK_SH, function ($handle) use ($streamId, $omit): StreamRead {
             $stat = fstat($handle);
-            if ($this->last !== null && $this->last->resume($handle, $stat, $streamId)) {
+            if ($this->last?->serves($streamId, $omit) && $this->last->resume($handle, $stat)) {
                 $read = $this->last;
             } else {
                 if ($this->last !== null && !rewind($handle)) {
                     throw new \RuntimeException("Unable to restart event store read: {$this->path}");
                 }
-                $read = new StreamRead($stat, $streamId);
+                // Keep a complete stream only when the omitted type itself has a sharing policy.
+                // A policy for another type does not make these payloads cheap to retain.
+                $read = new StreamRead(
+                    $stat,
+                    $streamId,
+                    new ReadPayloads($this->internLists),
+                    ($omit !== null && ($this->internLists[$omit] ?? []) !== []) ? null : $omit,
+                );
             }
             $this->last = null;
             foreach ($this->rows($handle, $read) as $row) {

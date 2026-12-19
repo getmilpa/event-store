@@ -44,7 +44,20 @@ final class StreamRead
     public function __construct(
         private readonly array|false $stat,
         private readonly ?string $streamId,
+        private readonly ReadPayloads $payloads,
+        private readonly ?string $omitted,
     ) {
+    }
+
+    /**
+     * Numbering can extend any read. A projected stream only serves that same projection.
+     * Full streams can also serve projections without changing the cached events.
+     */
+    public function serves(?string $streamId, ?string $omit): bool
+    {
+        return $streamId === null || (
+            $streamId === $this->streamId && ($this->omitted === null || $this->omitted === $omit)
+        );
     }
 
     /**
@@ -54,9 +67,9 @@ final class StreamRead
      * @param resource                                   $handle
      * @param array{dev: int, ino: int, size: int}|false $stat
      */
-    public function resume($handle, array|false $stat, ?string $streamId): bool
+    public function resume($handle, array|false $stat): bool
     {
-        if (($streamId !== null && $streamId !== $this->streamId) || !$stat || !$this->stat) {
+        if (!$stat || !$this->stat) {
             return false;
         }
         if ($stat['dev'] !== $this->stat['dev'] || $stat['ino'] !== $this->stat['ino'] || $stat['size'] < $this->offset) {
@@ -93,7 +106,7 @@ final class StreamRead
     {
         $this->maxSeq = max($this->maxSeq, (int) ($row['seq'] ?? 0));
         if ($this->streamId !== null && ($row['stream_id'] ?? null) === $this->streamId) {
-            $event = Event::fromArray($row);
+            $event = $this->payloads->decode($row, $this->omitted);
             if ($this->events !== [] && $event->seq < $this->events[array_key_last($this->events)]->seq) {
                 $this->ordered = false;
             }
@@ -112,11 +125,15 @@ final class StreamRead
      *
      * @return list<Event>
      */
-    public function events(): array
+    public function events(?string $omit = null): array
     {
         if (!$this->ordered) {
             usort($this->events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
             $this->ordered = true;
+        }
+
+        if ($omit !== null && $this->omitted === null) {
+            return array_map(static fn (Event $event): Event => ReadPayloads::project($event, $omit), $this->events);
         }
 
         return $this->events;
