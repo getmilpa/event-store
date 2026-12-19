@@ -28,6 +28,18 @@ abstract class EventStoreContractTestCase extends TestCase
 {
     abstract protected function createStore(): EventStoreInterface;
 
+    public function testPhysicalMarkersInsidePayloadAreOnlyUserData(): void
+    {
+        $store = $this->createStore();
+        $marker = ['mode' => 'delta', 'base_seq' => 1];
+        $payload = ['v' => 2, 'items' => [$marker, 'ø/字'], 'codec' => ['items' => $marker], 'last' => null];
+        $store->append(new Event('1', 'snapshot', $payload, 7, null));
+        $store->append(new Event('1', 'snapshot', $payload, 7, null));
+
+        self::assertSame([$payload, $payload], array_column($store->replay('1'), 'payload'));
+        self::assertSame([$payload, $payload], array_column($store->replayAll()['1'], 'payload'));
+    }
+
     public function testFirstAnswersTheFirstEventOfItsTypeInItsStreamAndNothingElse(): void
     {
         $store = $this->createStore();

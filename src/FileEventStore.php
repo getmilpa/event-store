@@ -35,10 +35,14 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
      * @param string                      $path        path to the JSONL log, created on first append
      * @param array<string, list<string>> $internLists list fields by event type whose repeated items
      *                                                 may share memory within one stream and field
+     * @param array<string, list<string>> $deltaLists  eligible list fields by type for v2 records
+     * @param bool                        $writeV2     opt in to v2 writes, independently of dual reading
      */
     public function __construct(
         private readonly string $path,
         private readonly array $internLists = [],
+        private readonly array $deltaLists = [],
+        private readonly bool $writeV2 = false,
     ) {
     }
 
@@ -53,10 +57,11 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
             throw new \RuntimeException("Unable to create event store directory: {$dir}");
         }
 
-        $this->locked(LOCK_EX, static function ($handle) use ($event): void {
-            $line = json_encode($event->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
-            fwrite($handle, $line . "\n");
-            fflush($handle);
+        $writer = new DeltaWriter($this->deltaLists, $this->writeV2);
+        $this->locked(LOCK_EX, function ($handle) use ($writer, $event): void {
+            $read = $this->last;
+            $this->last = null;
+            $this->last = $writer->append($handle, $event, $read);
         });
     }
 
@@ -91,9 +96,10 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
     public function first(string $streamId, string $type): ?Event
     {
         return $this->locked(LOCK_SH, function ($handle) use ($streamId, $type): ?Event {
-            foreach ($this->rows($handle) as $row) {
+            $reader = new ReadPayloads([], $this->deltaLists);
+            foreach ($this->rows($handle, $reader->codec) as $row) {
                 if (($row['stream_id'] ?? null) === $streamId && ($row['type'] ?? null) === $type) {
-                    return Event::fromArray($row);
+                    return $reader->decode($row, null);
                 }
             }
 
@@ -123,8 +129,9 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
     {
         return $this->locked(LOCK_SH, function ($handle): array {
             $ids = [];
-            foreach ($this->rows($handle) as $row) {
-                $id = Event::fromArray($row)->streamId;
+            $reader = new ReadPayloads([], $this->deltaLists);
+            foreach ($this->rows($handle, $reader->codec) as $row) {
+                $id = $reader->decode($row, null)->streamId;
                 // Prefix the key so PHP cannot coerce a numeric string to an integer.
                 $ids[':' . $id] = $id;
             }
@@ -169,9 +176,9 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
     private function grouped(?string $omit): array
     {
         return $this->locked(LOCK_SH, function ($handle) use ($omit): array {
-            $payloads = new ReadPayloads($this->internLists);
+            $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
             $streams = [];
-            foreach ($this->rows($handle) as $row) {
+            foreach ($this->rows($handle, $payloads->codec) as $row) {
                 $event = $payloads->decode($row, $omit);
                 $streams[$event->streamId][] = $event;
             }
@@ -200,17 +207,11 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
                 if ($this->last !== null && !rewind($handle)) {
                     throw new \RuntimeException("Unable to restart event store read: {$this->path}");
                 }
-                // Keep a complete stream only when the omitted type itself has a sharing policy.
-                // A policy for another type does not make these payloads cheap to retain.
-                $read = new StreamRead(
-                    $stat,
-                    $streamId,
-                    new ReadPayloads($this->internLists),
-                    ($omit !== null && ($this->internLists[$omit] ?? []) !== []) ? null : $omit,
-                );
+                $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
+                $read = new StreamRead($stat, $streamId, $payloads, $payloads->omission($omit));
             }
             $this->last = null;
-            foreach ($this->rows($handle, $read) as $row) {
+            foreach ($this->rows($handle, $read->payloads->codec, $read) as $row) {
                 $read->accept($row);
             }
 
@@ -229,17 +230,17 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
      *
      * @return \Generator<int, array<string, mixed>>
      */
-    private function rows($handle, ?StreamRead $read = null): \Generator
+    private function rows($handle, DeltaCodec $codec, ?StreamRead $read = null): \Generator
     {
         while (($raw = fgets($handle)) !== false) {
             $read?->advance($raw);
-            $line = trim($raw);
-            if ($line !== '') {
-                $row = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
-                if (is_array($row)) {
-                    yield $row;
-                }
+            $row = $codec->decode($raw);
+            if ($row !== null) {
+                yield $row;
             }
+        }
+        if (!feof($handle)) {
+            throw new \RuntimeException('Unable to complete event log read.');
         }
     }
 
@@ -249,6 +250,7 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
      *
      * @template T
      *
+     * @param \LOCK_SH|\LOCK_EX     $mode
      * @param \Closure(resource): T $operation
      *
      * @return T|null
@@ -256,11 +258,15 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
     private function locked(int $mode, \Closure $operation): mixed
     {
         if ($mode === LOCK_SH && !is_file($this->path)) {
+            $this->last = null;
+
             return null;
         }
 
-        $handle = fopen($this->path, $mode === LOCK_EX ? 'a' : 'r');
+        $handle = fopen($this->path, $mode === LOCK_EX ? 'a+' : 'r');
         if ($handle === false) {
+            $this->last = null;
+
             throw new \RuntimeException("Unable to open event store file: {$this->path}");
         }
 
@@ -270,6 +276,10 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
             }
 
             return $operation($handle);
+        } catch (\Throwable $error) {
+            $this->last = null;
+
+            throw $error;
         } finally {
             flock($handle, LOCK_UN);
             fclose($handle);
