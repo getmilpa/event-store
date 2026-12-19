@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/getmilpa/event-store/compare/v0.4.0...v0.5.0) (2026-12-18)
+
+### Features
+
+* Enumerate stream IDs one validated row at a time and group bulk replays directly under a shared lock. Equal sequence numbers keep their append order.
+* Add `ProjectedReplayInterface` for folds that can omit the payload of one event type. Public replay and the JSONL format remain unchanged.
+* Let file readers share repeated list items by stream and field with strict equality checks and a bounded index. The reader drops the index when its cached position becomes invalid.
+
+### Release checks
+
+* Run the reusable release guard on the exact tag returned by the publisher. Continue checking releases published manually.
+
 ## [0.4.0](https://github.com/getmilpa/event-store/compare/v0.3.2...v0.4.0) (2026-09-29)
 
 

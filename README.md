@@ -79,10 +79,32 @@ $state = array_reduce(
 | `FileEventStore` | Appends one JSON line per event to a flat file, under an exclusive `flock()` so concurrent appenders never interleave partial lines. `nextSeq()` and `replay()` both re-derive their answer from the file itself — a fresh instance pointed at the same path, in a different process or a different request, agrees with every other instance about both "what happened" and "what comes next". | Real persistence — the process engine's durable log. |
 | `InMemoryEventStore` | An in-process array. Nothing is written to disk; nothing survives past the instance's lifetime. | Tests, and zero-file consumers that don't need durability. |
 
-Both implement the same four-method `EventStoreInterface` (`append()`, `replay()`,
-`nextSeq()`, `streams()`), verified by one shared contract test suite
+Both implement the same five-method `EventStoreInterface` (`append()`, `replay()`,
+`nextSeq()`, `streams()`, `replayAll()`), verified by one shared contract test suite
 (`EventStoreContractTestCase`) so behavior — sequencing, stream isolation, replay order —
 never drifts between the two.
+
+## Reading a large ledger
+
+`streams()` validates one event at a time and retains only the first occurrence of each ID.
+`replayAll()` builds the ordered stream map directly. A reader that frequently sees repeated
+list items can opt in per event type and field.
+
+```php
+$log = new FileEventStore($path, ['CartSnapshot' => ['lines']]);
+$events = $log->replay('cart-42');
+$summary = $log->replayWithoutPayload('CartSnapshot', 'cart-42');
+```
+
+The optional pool shares strictly equal items within a stream and field, up to 4,096 entries
+and a 16 MiB admission budget measured in serialized bytes and key names. The budget limits
+the index. The resulting events still contain all their values. The pool belongs to one read
+and is discarded when that read is invalidated.
+
+Use `ProjectedReplayInterface` only for folds that ignore the specified type's payload.
+The returned map keeps each event in sequence order, including ties, and substitutes an
+empty payload for that type. Omit the stream ID to project the entire log. Existing stores
+can supply the original events to the same fold through `replay()` or `replayAll()`.
 
 ## Requirements
 

@@ -324,6 +324,144 @@ final class FileEventStoreSharedReadTest extends TestCase
         self::assertLessThan(64 * 1024, $held, sprintf('first() held %.1f KB of a %.1f MB stream', $held / 1024, filesize($this->file) / 1048576));
     }
 
+    public function testFailedCatchUpNeverExposesAnUncommittedTailAndReleasesTheLock(): void
+    {
+        $this->seed(['A' => 2]);
+        $store = new FileEventStore($this->path);
+        $before = $store->replay('A');
+        $baseline = file_get_contents($this->file);
+        file_put_contents($this->file, $this->row('A', 3, 'discarded') . '{', FILE_APPEND);
+        try {
+            $store->nextSeq();
+            self::fail('the invalid tail must be reported');
+        } catch (\JsonException) {
+            self::assertCount(2, $before);
+        }
+
+        $writer = fopen($this->file, 'r+');
+        self::assertIsResource($writer);
+        try {
+            self::assertTrue(flock($writer, LOCK_EX | LOCK_NB));
+            ftruncate($writer, 0);
+            fwrite($writer, $baseline . $this->row('A', 3, 'corrected'));
+        } finally {
+            fclose($writer);
+        }
+        self::assertSame(['seeded', 'seeded', 'corrected'], array_column($store->replay('A'), 'type'));
+        self::assertSame(4, $store->nextSeq());
+    }
+
+    public function testAnEmptyReadAndBlankLinesStillTrackExternalAppends(): void
+    {
+        file_put_contents($this->file, '');
+        $store = new FileEventStore($this->path);
+        self::assertSame([], $store->replay('A'));
+        file_put_contents($this->file, "\n \t \n" . $this->row('A', 9, 'started') . "\n", FILE_APPEND);
+        self::assertSame(10, $store->nextSeq());
+        self::assertSame('started', $store->replay('A')[0]->type);
+        self::assertSame('started', $store->first('A', 'started')?->type);
+    }
+
+    public function testProjectionAndListingsDoNotReplaceTheSharedCompleteRead(): void
+    {
+        $this->seed(['A' => 40, 'B' => 40]);
+        $store = new FileEventStore($this->path, ['snapshot' => ['items']]);
+        $payload = ['items' => [['nested' => ['id' => 1]]]];
+        $writer = new FileEventStore($this->file);
+        $writer->append(new Event('A', 'snapshot', $payload, 81, null));
+
+        $projected = $store->replayWithoutPayload('snapshot', 'A');
+        self::assertSame([], $projected['A'][40]->payload);
+        CountingFile::$read = 0;
+        $complete = $store->replay('A');
+        self::assertLessThan(200, CountingFile::$read);
+        self::assertSame($projected['A'][0], $complete[0]);
+        self::assertSame($payload, $complete[40]->payload);
+
+        $writer->append(new Event('A', 'snapshot', $payload, 81, null));
+        $writer->append(new Event('A', 'early', ['v' => true], 3, null));
+        self::assertSame(82, $store->nextSeq());
+        self::assertSame(['A', 'B'], $store->streams());
+        self::assertCount(43, $store->replayAll()['A']);
+        self::assertSame([], $store->replayWithoutPayload('snapshot')['A'][41]->payload);
+
+        CountingFile::$read = 0;
+        $after = $store->replay('A');
+        self::assertLessThan(200, CountingFile::$read);
+        self::assertEquals($writer->replay('A'), $after);
+        self::assertSame($complete[40], $after[41]);
+        self::assertSame($payload, $after[42]->payload);
+    }
+
+    public function testAProjectedReadOnlyServesItsOwnProjection(): void
+    {
+        $this->seed(['A' => 30]);
+        $store = new FileEventStore($this->path);
+        $first = $store->replayWithoutPayload('seeded', 'A');
+        self::assertSame([], $first['A'][0]->payload);
+        CountingFile::$read = 0;
+        self::assertSame($first, $store->replayWithoutPayload('seeded', 'A'));
+        self::assertLessThan(200, CountingFile::$read);
+        self::assertSame(['n' => 0], $store->replayWithoutPayload('other', 'A')['A'][0]->payload);
+        $full = $store->replay('A');
+        self::assertEquals((new FileEventStore($this->file))->replay('A'), $full);
+        self::assertSame([], $store->replayWithoutPayload('seeded', 'A')['A'][0]->payload);
+        self::assertSame($full, $store->replay('A'));
+    }
+
+    public function testReplacingTheLogReleasesThePoolEvenWhenTheLastLineMatches(): void
+    {
+        $event = $this->row('A', 1, 'snapshot', ['items' => ['value']]);
+        file_put_contents($this->file, $event);
+        $store = new FileEventStore($this->path, ['snapshot' => ['items']]);
+        $store->replay('A');
+        $last = new \ReflectionProperty($store, 'last');
+        $pool = new \ReflectionProperty($last->getValue($store), 'payloads');
+        $old = \WeakReference::create($pool->getValue($last->getValue($store)));
+        self::assertNotNull($old->get());
+
+        file_put_contents($this->file . '.new', $event);
+        rename($this->file . '.new', $this->file);
+        self::assertSame(['value'], $store->replay('A')[0]->payload['items']);
+        self::assertNull($old->get());
+
+        $new = \WeakReference::create($pool->getValue($last->getValue($store)));
+        file_put_contents($this->file, rtrim($event));
+        self::assertCount(1, $store->replay('A'));
+        self::assertNull($new->get());
+        self::assertNull($last->getValue($store));
+    }
+
+    public function testTheSharedLockCoversDiscoveryProjectionAndReplay(): void
+    {
+        $this->seed(['A' => 3]);
+        $reader = new FileEventStore($this->path);
+        $other = fopen($this->file, 'r+');
+        self::assertIsResource($other);
+        try {
+            foreach ([
+                $reader->streams(...),
+                $reader->replayAll(...),
+                fn () => $reader->replayWithoutPayload('seeded'),
+                fn () => $reader->replay('A'),
+                fn () => $reader->first('A', 'seeded'),
+            ] as $read) {
+                CountingFile::$onRead = static function () use ($other): void {
+                    self::assertTrue(flock($other, LOCK_SH | LOCK_NB), 'a second reader can enter');
+                    flock($other, LOCK_UN);
+                    self::assertFalse(flock($other, LOCK_EX | LOCK_NB), 'a writer must wait');
+                };
+                $read();
+                self::assertNull(CountingFile::$onRead, 'the control ran while the reader held the file');
+                self::assertTrue(flock($other, LOCK_EX | LOCK_NB), 'writers can enter when the read returns');
+                flock($other, LOCK_UN);
+            }
+        } finally {
+            CountingFile::$onRead = null;
+            fclose($other);
+        }
+    }
+
     public function testFirstOfAMissingLogIsNull(): void
     {
         self::assertNull((new FileEventStore($this->file . '.missing'))->first('A', 'opened'));
@@ -366,6 +504,8 @@ final class CountingFile
 
     public static int $read = 0;
 
+    public static ?\Closure $onRead = null;
+
     /** @var resource|null */
     public $context;
 
@@ -392,6 +532,11 @@ final class CountingFile
 
     public function stream_read(int $count): string|false
     {
+        $probe = self::$onRead;
+        self::$onRead = null;
+        if ($probe !== null) {
+            $probe();
+        }
         $bytes = fread($this->handle, $count);
         self::$read += $bytes === false ? 0 : \strlen($bytes);
 
