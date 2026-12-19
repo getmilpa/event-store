@@ -324,6 +324,44 @@ final class FileEventStoreSharedReadTest extends TestCase
         self::assertLessThan(64 * 1024, $held, sprintf('first() held %.1f KB of a %.1f MB stream', $held / 1024, filesize($this->file) / 1048576));
     }
 
+    public function testFailedCatchUpNeverExposesAnUncommittedTailAndReleasesTheLock(): void
+    {
+        $this->seed(['A' => 2]);
+        $store = new FileEventStore($this->path);
+        $before = $store->replay('A');
+        $baseline = file_get_contents($this->file);
+        file_put_contents($this->file, $this->row('A', 3, 'discarded') . '{', FILE_APPEND);
+        try {
+            $store->nextSeq();
+            self::fail('the invalid tail must be reported');
+        } catch (\JsonException) {
+            self::assertCount(2, $before);
+        }
+
+        $writer = fopen($this->file, 'r+');
+        self::assertIsResource($writer);
+        try {
+            self::assertTrue(flock($writer, LOCK_EX | LOCK_NB));
+            ftruncate($writer, 0);
+            fwrite($writer, $baseline . $this->row('A', 3, 'corrected'));
+        } finally {
+            fclose($writer);
+        }
+        self::assertSame(['seeded', 'seeded', 'corrected'], array_column($store->replay('A'), 'type'));
+        self::assertSame(4, $store->nextSeq());
+    }
+
+    public function testAnEmptyReadAndBlankLinesStillTrackExternalAppends(): void
+    {
+        file_put_contents($this->file, '');
+        $store = new FileEventStore($this->path);
+        self::assertSame([], $store->replay('A'));
+        file_put_contents($this->file, "\n \t \n" . $this->row('A', 9, 'started') . "\n", FILE_APPEND);
+        self::assertSame(10, $store->nextSeq());
+        self::assertSame('started', $store->replay('A')[0]->type);
+        self::assertSame('started', $store->first('A', 'started')?->type);
+    }
+
     public function testFirstOfAMissingLogIsNull(): void
     {
         self::assertNull((new FileEventStore($this->file . '.missing'))->first('A', 'opened'));
