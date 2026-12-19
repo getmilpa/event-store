@@ -88,17 +88,16 @@ final class ReadPayloads
     }
 
     /**
-     * Legacy rows can lack the observation. Check their original types before projection.
+     * Check the four required fields before projection. Event::fromArray() handles the
+     * optional observation, including older rows written before it existed.
      *
      * @param array<string, mixed> $row
      */
     private static function event(array $row): Event
     {
-        if (!isset($row['stream_id'], $row['type'], $row['payload'], $row['seq'])
-            || !\is_string($row['stream_id']) || !\is_string($row['type'])
-            || !\is_array($row['payload']) || !\is_int($row['seq'])
-            || (isset($row['recorded_at']) && !\is_string($row['recorded_at']))) {
-            throw new \TypeError('Invalid event identity, payload, sequence or observation.');
+        if (!\is_string($row['stream_id'] ?? null) || !\is_string($row['type'] ?? null)
+            || !\is_array($row['payload'] ?? null) || !\is_int($row['seq'] ?? null)) {
+            throw new \TypeError('Invalid event identity, payload or sequence.');
         }
 
         return Event::fromArray($row);

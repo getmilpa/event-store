@@ -236,6 +236,17 @@ final class FileEventStoreTest extends EventStoreContractTestCase
         }
     }
 
+    public function testProjectionAllowsAMissingLegacyObservationAndRejectsANonString(): void
+    {
+        $store = new FileEventStore($this->path);
+        file_put_contents($this->path, '{"stream_id":"a","type":"snapshot","payload":[],"seq":1}' . "\n");
+        self::assertNull($store->replayWithoutPayload('snapshot', 'a')['a'][0]->recordedAt);
+
+        file_put_contents($this->path, '{"stream_id":"a","type":"snapshot","payload":[],"seq":2,"recorded_at":0}' . "\n", \FILE_APPEND);
+        $this->expectException(\TypeError::class);
+        $store->replayWithoutPayload('snapshot', 'a');
+    }
+
     public function testListInterningAndProjectionKeepRepeatedValuesWithinTheReadBudget(): void
     {
         $writer = new FileEventStore($this->path);
