@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Milpa\EventStore\Tests;
 
+use Milpa\EventStore\CorruptEventException;
 use Milpa\EventStore\Event;
 use Milpa\EventStore\EventStoreInterface;
 use Milpa\EventStore\FileEventStore;
@@ -36,6 +37,79 @@ final class FileEventStoreTest extends EventStoreContractTestCase
     protected function createStore(): EventStoreInterface
     {
         return new FileEventStore($this->path);
+    }
+
+    public function testDefaultWriterRetainsTheV1WireFormatWithEitherListPolicy(): void
+    {
+        $event = new Event('one', 'snapshot', ['items' => ["é/\u{2028}", 1.0, -0.0, false]], 2, null);
+        $policy = ['snapshot' => ['items']];
+        $plain = json_encode($event->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES) . "\n";
+        (new FileEventStore($this->path))->append($event);
+        (new FileEventStore($this->path, $policy))->append($event);
+        (new FileEventStore($this->path, $policy, $policy))->append($event);
+        (new FileEventStore($this->path, writeV2: true))->append($event);
+        self::assertSame(str_repeat($plain, 4), file_get_contents($this->path));
+    }
+
+    public function testEveryReaderChecksCorruptV2EvenOnUnrelatedStreamsAndOmittedBodies(): void
+    {
+        $store = new FileEventStore($this->path, deltaLists: ['snapshot' => ['items']], writeV2: true);
+        $first = new Event('A', 'opening', ['ok' => true], 1, null);
+        $store->append($first);
+        $store->append(new Event('B', 'snapshot', ['items' => ['private']], 2, null));
+        $valid = file_get_contents($this->path);
+        file_put_contents($this->path, str_replace('private', 'changed', $valid));
+        self::assertEquals($first, $store->first('A', 'opening'));
+
+        foreach ([
+            $store->streams(...), $store->nextSeq(...), $store->replayAll(...),
+            fn () => $store->first('B', 'snapshot'), fn () => $store->replay('A'),
+            fn () => $store->replayWithoutPayload('snapshot'),
+            fn () => $store->replayWithoutPayload('snapshot', 'B'),
+            fn () => (new FileEventStore($this->path))->replay('A'),
+        ] as $read) {
+            try {
+                $read();
+                self::fail('A corrupt body must fail before filtering or projection.');
+            } catch (CorruptEventException $e) {
+                self::assertStringNotContainsString('changed', $e->getMessage());
+            }
+        }
+        file_put_contents($this->path, $valid);
+        self::assertSame(3, $store->nextSeq());
+        self::assertSame(['items' => ['private']], $store->first('B', 'snapshot')?->payload);
+    }
+
+    public function testInterleavedV1AndV2KeepLogicalOrderAndResetOnlyTheirOwnTuple(): void
+    {
+        $plain = new FileEventStore($this->path);
+        $dual = new FileEventStore($this->path, deltaLists: ['snapshot' => ['items', 'extra']], writeV2: true);
+        $items = [str_repeat('x', 8000), ['mode' => 'delta', 'base_seq' => 1]];
+        $full = ['z' => false, 'items' => $items, 'a' => 'last', 'extra' => []];
+        $time = new \DateTimeImmutable('2024-03-01T00:59:59.000005+01:00');
+        $events = [];
+        foreach (['A', 'B', 'A', 'A', 'B', 'A', 'A'] as $index => $stream) {
+            $event = new Event($stream, 'snapshot', $full, $index + 1, $time);
+            $events[$stream][] = $event->toArray();
+            if ($index === 3) {
+                $plain->append($event);
+                self::assertSame(5, $dual->nextSeq());
+            } else {
+                $dual->append($event);
+            }
+        }
+
+        $modes = array_map(static fn (string $line): string => json_decode($line, true)['codec']['items']['mode'] ?? 'v1', file($this->path));
+        self::assertSame(['literal', 'literal', 'delta', 'v1', 'delta', 'literal', 'delta'], $modes);
+        foreach ([$plain, $dual, new FileEventStore($this->path)] as $reader) {
+            self::assertSame(['A', 'B'], $reader->streams());
+            self::assertSame(8, $reader->nextSeq());
+            self::assertSame($events['A'][0], $reader->first('A', 'snapshot')?->toArray());
+            foreach ($reader->replayAll() as $id => $rows) {
+                self::assertSame($events[$id], array_map(static fn (Event $e): array => $e->toArray(), $rows));
+                self::assertEquals($rows, $reader->replay($id));
+            }
+        }
     }
 
     public function testTheLogFileHasOneLinePerAppendedEvent(): void

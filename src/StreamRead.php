@@ -25,6 +25,7 @@ final class StreamRead
 {
     private int $offset = 0;
 
+    /** @var non-negative-int */
     private int $lastLength = 0;
 
     private ?string $lastHash = '';
@@ -44,7 +45,7 @@ final class StreamRead
     public function __construct(
         private readonly array|false $stat,
         private readonly ?string $streamId,
-        private readonly ReadPayloads $payloads,
+        public readonly ReadPayloads $payloads,
         private readonly ?string $omitted,
     ) {
     }
@@ -76,10 +77,26 @@ final class StreamRead
             return false;
         }
 
-        return $this->lastLength === 0 || (
-            fseek($handle, $this->offset - $this->lastLength) === 0
-            && hash('xxh128', (string) fread($handle, $this->lastLength)) === $this->lastHash
-        );
+        if ($this->lastLength === 0) {
+            return true;
+        }
+        // A wrapper may return less than a whole line in one fread, even before EOF.
+        $hash = hash_init('xxh128');
+
+        return fseek($handle, $this->offset - $this->lastLength) === 0
+            && hash_update_stream($hash, $handle, $this->lastLength) === $this->lastLength
+            && hash_final($hash) === $this->lastHash;
+    }
+
+    /**
+     * An append can build on this state only if there is no unread tail.
+     *
+     * @param resource                             $handle
+     * @param array{dev: int, ino: int, size: int} $stat
+     */
+    public function atEnd($handle, array $stat): bool
+    {
+        return $this->complete() && $stat['size'] === $this->offset && $this->resume($handle, $stat);
     }
 
     /** Every physical line advances the position, including blank lines and unrelated streams. */

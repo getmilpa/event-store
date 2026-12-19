@@ -45,6 +45,167 @@ final class FileEventStoreSharedReadTest extends TestCase
         @unlink($this->file);
     }
 
+    public function testAnUnconfirmedWriterOnlyReadsTheTailAndStaysLiteralUntilACompleteRead(): void
+    {
+        $this->seed(['old' => 3000]);
+        $store = $this->writer();
+        $items = ['items' => [str_repeat('v', 4000)]];
+        CountingFile::$read = 0;
+        $store->append(new Event('A', 'snapshot', $items, 3001, null));
+        $store->append(new Event('A', 'snapshot', $items, 3002, null));
+        self::assertLessThan(100, CountingFile::$read);
+        self::assertSame('literal', $this->lastMode());
+        self::assertSame(3003, $store->nextSeq());
+        CountingFile::$read = 0;
+        $store->append(new Event('A', 'snapshot', $items, 3003, null));
+        self::assertLessThan(5000, CountingFile::$read);
+        self::assertSame('delta', $this->lastMode());
+
+        $other = new FileEventStore($this->file);
+        $other->append(new Event('B', 'other', [], 3004, null));
+        CountingFile::$read = 0;
+        $store->append(new Event('A', 'snapshot', $items, 3005, null));
+        $store->append(new Event('A', 'snapshot', $items, 3006, null));
+        self::assertLessThan(100, CountingFile::$read);
+        self::assertSame('literal', $this->lastMode());
+        self::assertCount(5, $store->replay('A'));
+        $store->append(new Event('A', 'snapshot', $items, 3007, null));
+        self::assertSame('delta', $this->lastMode());
+    }
+
+    public function testAColdProjectionKeepsOnlyTheProjectionAndItsLatestBase(): void
+    {
+        $writer = $this->writer();
+        for ($i = 1; $i <= 20; ++$i) {
+            $writer->append(new Event('A', 'snapshot', ['items' => [str_repeat('k', 8000), $i]], $i, null));
+        }
+        $reader = $this->writer();
+        $projected = $reader->replayWithoutPayload('snapshot', 'A')['A'];
+        self::assertSame(array_fill(0, 20, []), array_column($projected, 'payload'));
+        $reader->append(new Event('A', 'snapshot', ['items' => [str_repeat('k', 8000), 21]], 21, null));
+        self::assertSame('delta', $this->lastMode());
+        CountingFile::$read = 0;
+        $complete = $reader->replay('A');
+        self::assertGreaterThan(8000, CountingFile::$read);
+        self::assertSame(21, $complete[20]->payload['items'][1]);
+        CountingFile::$read = 0;
+        self::assertSame([], $reader->replayWithoutPayload('snapshot', 'A')['A'][20]->payload);
+        self::assertSame($complete[0], $reader->replay('A')[0]);
+        self::assertLessThan(2000, CountingFile::$read);
+    }
+
+    public function testSameSizeReplacementTruncationAndChangedLastLineDisallowDeltas(): void
+    {
+        $writer = $this->writer();
+        $event = static fn (int $i): Event => new Event('one', 'snapshot', ['items' => [str_repeat('v', 4096)]], $i, null);
+        $writer->append($event(1));
+        $original = file_get_contents($this->file);
+        file_put_contents($this->file . '.new', $original);
+        rename($this->file . '.new', $this->file);
+        $writer->append($event(2));
+        self::assertSame('literal', $this->lastMode());
+        self::assertSame(3, $writer->nextSeq());
+        $writer->append($event(3));
+        self::assertSame('delta', $this->lastMode());
+
+        file_put_contents($this->file, $original);
+        $writer->append($event(4));
+        self::assertSame('literal', $this->lastMode());
+        self::assertSame(5, $writer->nextSeq());
+        file_put_contents($this->file, str_replace('"seq":4', '"seq":2', file_get_contents($this->file)));
+        $writer->append($event(5));
+        self::assertSame('literal', $this->lastMode());
+        self::assertSame([1, 2, 5], array_column($writer->replay('one'), 'seq'));
+    }
+
+    public function testIncompleteTailIsSeparatedWithoutTruncatingOrRepairingIt(): void
+    {
+        $store = $this->writer();
+        $event = static fn (int $i): Event => new Event('one', 'snapshot', ['items' => [str_repeat('a', 3000)]], $i, null);
+        $store->append($event(1));
+        $first = rtrim(file_get_contents($this->file));
+        file_put_contents($this->file, $first);
+        $store->append($event(2));
+        self::assertSame('literal', $this->lastMode());
+        self::assertStringStartsWith($first . "\n", file_get_contents($this->file));
+        self::assertCount(2, $store->replay('one'));
+
+        file_put_contents($this->file, '{"cut":', FILE_APPEND);
+        $partial = file_get_contents($this->file);
+        $store->append($event(3));
+        self::assertStringStartsWith($partial . "\n", file_get_contents($this->file));
+        self::assertSame('literal', $this->lastMode());
+        $this->expectException(\JsonException::class);
+        $store->replayAll();
+    }
+
+    public function testShortWritesAreCompletedUnderTheExclusiveLock(): void
+    {
+        $store = $this->writer();
+        $calls = 0;
+        $other = fopen($this->file, 'a+');
+        CountingFile::$onWrite = static function ($handle, string $bytes) use ($other, &$calls): int {
+            self::assertFalse(flock($other, LOCK_SH | LOCK_NB));
+            ++$calls;
+
+            return ($calls % 2) === 0 ? 0 : fwrite($handle, substr($bytes, 0, 57));
+        };
+
+        try {
+            $event = new Event('one', 'snapshot', ['items' => [str_repeat('λ', 700)]], 1, null);
+            $store->append($event);
+            self::assertGreaterThan(10, $calls);
+            self::assertEquals([$event], (new FileEventStore($this->file))->replay('one'));
+        } finally {
+            CountingFile::$onWrite = null;
+            fclose($other);
+        }
+    }
+
+    public function testFailedWritesFlushesAndWrongSizesInvalidateTheRead(): void
+    {
+        foreach (['zero', 'flush', 'size'] as $failure) {
+            file_put_contents($this->file, '');
+            $store = $this->writer();
+            $items = ['items' => [str_repeat('a', 2000)]];
+            $store->append(new Event('one', 'snapshot', $items, 1, null));
+            $saved = file_get_contents($this->file);
+            CountingFile::$onWrite = match ($failure) {
+                'zero' => static fn (): int => 0,
+                'size' => static fn ($handle, string $bytes): int => \strlen($bytes),
+                default => null,
+            };
+            CountingFile::$flush = $failure !== 'flush';
+
+            try {
+                $store->append(new Event('one', 'snapshot', $items, 2, null));
+                self::fail('A failed append must not be acknowledged.');
+            } catch (\RuntimeException $error) {
+                self::assertStringContainsString('event log write', $error->getMessage());
+            } finally {
+                CountingFile::$onWrite = null;
+                CountingFile::$flush = true;
+            }
+            file_put_contents($this->file, $saved);
+            $store->append(new Event('one', 'snapshot', $items, 3, null));
+            self::assertSame('literal', $this->lastMode());
+        }
+    }
+
+    private function writer(): FileEventStore
+    {
+        $policy = ['snapshot' => ['items']];
+
+        return new FileEventStore($this->path, $policy, $policy, true);
+    }
+
+    private function lastMode(): string
+    {
+        $lines = file($this->file);
+
+        return json_decode($lines[array_key_last($lines)], true, flags: JSON_THROW_ON_ERROR)['codec']['items']['mode'];
+    }
+
     public function testARepeatedReplayHandsTheSameEventsWithoutReadingTheLogAgain(): void
     {
         $this->seed(['A' => 40, 'B' => 40]);
@@ -505,6 +666,8 @@ final class CountingFile
     public static int $read = 0;
 
     public static ?\Closure $onRead = null;
+    public static ?\Closure $onWrite = null;
+    public static bool $flush = true;
 
     /** @var resource|null */
     public $context;
@@ -545,7 +708,7 @@ final class CountingFile
 
     public function stream_write(string $data): int|false
     {
-        return fwrite($this->handle, $data);
+        return self::$onWrite === null ? fwrite($this->handle, $data) : (self::$onWrite)($this->handle, $data);
     }
 
     public function stream_eof(): bool
@@ -565,7 +728,7 @@ final class CountingFile
 
     public function stream_flush(): bool
     {
-        return fflush($this->handle);
+        return self::$flush && fflush($this->handle);
     }
 
     public function stream_lock(int $operation): bool

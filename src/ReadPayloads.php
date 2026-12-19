@@ -34,9 +34,26 @@ final class ReadPayloads
     /** @var array<string, array<string, array<string, mixed>>> */
     private array $items = [];
 
-    /** @param array<string, list<string>> $fields list-valued payload fields by exact event type */
-    public function __construct(private readonly array $fields)
+    /** Physical decoding runs before admission to the read-local pool or a projection. */
+    public readonly DeltaCodec $codec;
+
+    /**
+     * @param array<string, list<string>> $fields     lists whose repeated items can share storage
+     * @param array<string, list<string>> $deltaLists complete set of eligible fields for each declared type
+     */
+    public function __construct(private readonly array $fields, private readonly array $deltaLists = [])
     {
+        $this->codec = new DeltaCodec($deltaLists);
+    }
+
+    /** A cold projection retains no historical bodies for types with a delta policy. */
+    public function omission(?string $type): ?string
+    {
+        if ($type === null || isset($this->deltaLists[$type])) {
+            return $type;
+        }
+
+        return ($this->fields[$type] ?? []) === [] ? $type : null;
     }
 
     /**
@@ -47,7 +64,7 @@ final class ReadPayloads
      */
     public function decode(array $row, ?string $omit): Event
     {
-        $event = Event::fromArray($row);
+        $event = self::event($row);
         if ($event->type === $omit) {
             return self::project($event, $omit);
         }
@@ -68,6 +85,23 @@ final class ReadPayloads
         }
 
         return new Event($event->streamId, $event->type, $payload, $event->seq, $event->recordedAt);
+    }
+
+    /**
+     * Legacy rows can lack the observation. Check their original types before projection.
+     *
+     * @param array<string, mixed> $row
+     */
+    private static function event(array $row): Event
+    {
+        if (!isset($row['stream_id'], $row['type'], $row['payload'], $row['seq'])
+            || !\is_string($row['stream_id']) || !\is_string($row['type'])
+            || !\is_array($row['payload']) || !\is_int($row['seq'])
+            || (isset($row['recorded_at']) && !\is_string($row['recorded_at']))) {
+            throw new \TypeError('Invalid event identity, payload, sequence or observation.');
+        }
+
+        return Event::fromArray($row);
     }
 
     /** Project an already shared event without changing the object in the complete stream. */
