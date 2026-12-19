@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/getmilpa/event-store/compare/v0.5.0...v0.6.0) (2026-12-19)
+
+### Features
+
+* Read original and versioned JSONL records in the same file. Validate each physical record before replay, filtering or projection. A damaged versioned record raises `CorruptEventException`.
+* Configure repeated list fields with `deltaLists`. The writer can store a full value or a bounded delta against a verified base. Records remain self-contained when a delta would save too little or the chain reaches its limit.
+* Keep the original write format by default. Enable `writeV2` only after all readers of a shared log have been upgraded. Existing files are never rewritten during the upgrade.
+
 ## [0.5.0](https://github.com/getmilpa/event-store/compare/v0.4.0...v0.5.0) (2026-12-18)
 
 ### Features
