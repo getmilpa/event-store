@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/getmilpa/event-store/compare/v0.6.0...v0.7.0) (2026-12-20)
+
+
+### Features
+
+* **event-store:** assign sequences and append under one exclusive lock ([#28](https://github.com/getmilpa/event-store/issues/28)) ([5cb0d9d](https://github.com/getmilpa/event-store/commit/5cb0d9dfbfb736e54ca19c0708bafc1618af4cc1))
+
 ## [0.6.0](https://github.com/getmilpa/event-store/compare/v0.5.0...v0.6.0) (2026-12-19)
 
 ### Features
