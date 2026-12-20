@@ -17,6 +17,7 @@ namespace Milpa\EventStore\Tests;
 use Milpa\EventStore\Event;
 use Milpa\EventStore\EventStoreInterface;
 use Milpa\EventStore\FirstEventInterface;
+use Milpa\EventStore\SequentialAppendInterface;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -27,6 +28,24 @@ use PHPUnit\Framework\TestCase;
 abstract class EventStoreContractTestCase extends TestCase
 {
     abstract protected function createStore(): EventStoreInterface;
+
+    public function testBuiltInStoresAppendOnePastTheGlobalMaximumAndReturnThatFact(): void
+    {
+        $store = $this->createStore();
+        self::assertInstanceOf(SequentialAppendInterface::class, $store);
+        self::assertSame(1, $store->appendNext('A', 'start', [])->seq);
+        $store->append(new Event('B', 'import', [], 42));
+        $store->append(new Event('A', 'later', [], 2));
+        $fact = $store->appendNext('A', 'done', ['ticket' => 84]);
+
+        self::assertSame(43, $fact->seq);
+        self::assertSame('done', $fact->type);
+        self::assertSame('A', $fact->streamId);
+        self::assertSame(['ticket' => 84], $fact->payload);
+        self::assertNotNull($fact->recordedAt);
+        self::assertSame($fact->toArray(), $store->replay('A')[2]->toArray());
+        self::assertSame(44, $store->nextSeq());
+    }
 
     public function testExplicitSequencesKeepGlobalMaximumAndStableTiesAcrossNumericStreamNames(): void
     {

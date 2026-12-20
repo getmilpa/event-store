@@ -26,7 +26,7 @@ namespace Milpa\EventStore;
  * what was appended since: every call checks that it is still the same file, no shorter, with the
  * same last line, and reads it again from the start when it is not.
  */
-final class FileEventStore implements EventStoreInterface, FirstEventInterface, ProjectedReplayInterface
+final class FileEventStore implements SequentialAppendInterface, FirstEventInterface, ProjectedReplayInterface
 {
     /** Only a completed read can be shared with the next caller. */
     private ?StreamRead $last = null;
@@ -52,16 +52,43 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
      */
     public function append(Event $event): void
     {
+        $this->write($event);
+    }
+
+    /** {@inheritDoc} */
+    public function appendNext(string $streamId, string $type, array $payload): Event
+    {
+        return $this->write(static fn (int $seq): Event => new Event($streamId, $type, $payload, $seq));
+    }
+
+    /**
+     * Imported events keep their numbers. For a new event, catch up on the same
+     * locked handle that will append and flush the row. A shared-lock nextSeq()
+     * followed by a separate append would leave a gap for a competing writer.
+     *
+     * @param Event|\Closure(int): Event $entry
+     */
+    private function write(Event|\Closure $entry): Event
+    {
         $dir = \dirname($this->path);
-        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+        if (!is_dir($dir) && !@mkdir($dir, 0o775, true) && !is_dir($dir)) {
             throw new \RuntimeException("Unable to create event store directory: {$dir}");
         }
 
         $writer = new DeltaWriter($this->deltaLists, $this->writeV2);
-        $this->locked(LOCK_EX, function ($handle) use ($writer, $event): void {
+        return $this->locked(LOCK_EX, function ($handle) use ($writer, $entry): Event {
             $read = $this->last;
+            if ($entry instanceof \Closure) {
+                if (!rewind($handle)) {
+                    throw new \RuntimeException("Unable to read the locked event store: {$this->path}");
+                }
+                $read = $this->scan($handle, null, null);
+                $entry = $entry($read->maxSeq() + 1);
+            }
             $this->last = null;
-            $this->last = $writer->append($handle, $event, $read);
+            $this->last = $writer->append($handle, $entry, $read);
+
+            return $entry;
         });
     }
 
@@ -114,9 +141,7 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
     public function nextSeq(): int
     {
         // Keep the selected stream hot while numbering across the entire log (evidence/1042, 1045).
-        $this->read(null);
-
-        return ($this->last?->maxSeq() ?? 0) + 1;
+        return ($this->read(null)?->maxSeq() ?? 0) + 1;
     }
 
     /**
@@ -253,7 +278,7 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
      * @param \LOCK_SH|\LOCK_EX     $mode
      * @param \Closure(resource): T $operation
      *
-     * @return T|null
+     * @return ($mode is \LOCK_EX ? T : T|null)
      */
     private function locked(int $mode, \Closure $operation): mixed
     {

@@ -19,7 +19,7 @@ namespace Milpa\EventStore;
  * {@see FileEventStore}, kept entirely in process memory. For tests and zero-file consumers —
  * nothing is written to disk and nothing survives past the instance's lifetime.
  */
-final class InMemoryEventStore implements EventStoreInterface, FirstEventInterface
+final class InMemoryEventStore implements SequentialAppendInterface, FirstEventInterface
 {
     /** @var list<Event> */
     private array $events = [];
@@ -33,6 +33,15 @@ final class InMemoryEventStore implements EventStoreInterface, FirstEventInterfa
     {
         $this->events[] = $event;
         $this->maximum = max($this->maximum, $event->seq);
+    }
+
+    /** {@inheritDoc} */
+    public function appendNext(string $streamId, string $type, array $payload): Event
+    {
+        $event = new Event($streamId, $type, $payload, $this->nextSeq());
+        $this->append($event);
+
+        return $event;
     }
 
     /**
