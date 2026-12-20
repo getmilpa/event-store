@@ -183,12 +183,7 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
                 $streams[$event->streamId][] = $event;
             }
 
-            foreach ($streams as &$events) {
-                usort($events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
-            }
-            unset($events);
-
-            return $streams;
+            return array_map(ReadPayloads::ordered(...), $streams);
         }) ?? [];
     }
 
@@ -199,27 +194,32 @@ final class FileEventStore implements EventStoreInterface, FirstEventInterface, 
      */
     private function read(?string $streamId, ?string $omit = null): ?StreamRead
     {
-        $result = $this->locked(LOCK_SH, function ($handle) use ($streamId, $omit): StreamRead {
-            $stat = fstat($handle);
-            if ($this->last?->serves($streamId, $omit) && $this->last->resume($handle, $stat)) {
-                $read = $this->last;
-            } else {
-                if ($this->last !== null && !rewind($handle)) {
-                    throw new \RuntimeException("Unable to restart event store read: {$this->path}");
-                }
-                $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
-                $read = new StreamRead($stat, $streamId, $payloads, $payloads->omission($omit));
-            }
-            $this->last = null;
-            foreach ($this->rows($handle, $read->payloads->codec, $read) as $row) {
-                $read->accept($row);
-            }
+        return $this->locked(LOCK_SH, fn ($handle): StreamRead => $this->scan($handle, $streamId, $omit));
+    }
 
-            return $read;
-        });
-        $this->last = $result?->complete() ? $result : null;
+    /**
+     * Advance the cursor under the caller's lock, including events from other streams.
+     *
+     * @param resource $handle
+     */
+    private function scan($handle, ?string $streamId, ?string $omit): StreamRead
+    {
+        $stat = fstat($handle);
+        $read = $this->last;
+        $this->last = null;
+        if (!$read?->serves($streamId, $omit) || !$read->resume($handle, $stat)) {
+            if ($read !== null && !rewind($handle)) {
+                throw new \RuntimeException("Unable to restart event store read: {$this->path}");
+            }
+            $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
+            $read = new StreamRead($stat, $streamId, $payloads, $payloads->omission($omit));
+        }
+        foreach ($this->rows($handle, $read->payloads->codec, $read) as $row) {
+            $read->accept($row);
+        }
+        $this->last = $read->complete() ? $read : null;
 
-        return $result;
+        return $read;
     }
 
     /**
