@@ -41,9 +41,11 @@ final readonly class DeltaWriter
         }
         if (!$this->writeV2) {
             $line = json_encode($event->toArray(), \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
-            self::write($handle, $stat['size'], $line . "\n");
+            // Only appendNext supplies the uncached read of a valid final row without a newline.
+            $separator = $read?->complete() === false ? "\n" : '';
+            self::write($handle, $stat['size'], $separator . $line . "\n");
 
-            return $read;
+            return $read?->complete() ? $read : null;
         }
 
         if ($stat['size'] === 0) {

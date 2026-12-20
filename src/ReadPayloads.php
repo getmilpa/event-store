@@ -46,6 +46,20 @@ final class ReadPayloads
         $this->codec = new DeltaCodec($deltaLists);
     }
 
+    /**
+     * Stable per-stream replay. Imports can arrive out of order or share a sequence.
+     *
+     * @param array<int, Event> $events
+     *
+     * @return list<Event>
+     */
+    public static function ordered(array $events): array
+    {
+        usort($events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
+
+        return $events;
+    }
+
     /** A cold projection retains no historical bodies for types with a delta policy. */
     public function omission(?string $type): ?string
     {

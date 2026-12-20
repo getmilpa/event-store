@@ -19,10 +19,12 @@ namespace Milpa\EventStore;
  * {@see FileEventStore}, kept entirely in process memory. For tests and zero-file consumers —
  * nothing is written to disk and nothing survives past the instance's lifetime.
  */
-final class InMemoryEventStore implements EventStoreInterface, FirstEventInterface
+final class InMemoryEventStore implements SequentialAppendInterface, FirstEventInterface
 {
     /** @var list<Event> */
     private array $events = [];
+
+    private int $maximum = 0;
 
     /**
      * Appends `$event` to the in-memory log. Events are never mutated or removed once appended.
@@ -30,6 +32,16 @@ final class InMemoryEventStore implements EventStoreInterface, FirstEventInterfa
     public function append(Event $event): void
     {
         $this->events[] = $event;
+        $this->maximum = max($this->maximum, $event->seq);
+    }
+
+    /** {@inheritDoc} */
+    public function appendNext(string $streamId, string $type, array $payload): Event
+    {
+        $event = new Event($streamId, $type, $payload, $this->nextSeq());
+        $this->append($event);
+
+        return $event;
     }
 
     /**
@@ -39,14 +51,10 @@ final class InMemoryEventStore implements EventStoreInterface, FirstEventInterfa
      */
     public function replay(string $streamId): array
     {
-        $events = array_values(array_filter(
+        return ReadPayloads::ordered(array_filter(
             $this->events,
             static fn (Event $event): bool => $event->streamId === $streamId,
         ));
-
-        usort($events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
-
-        return $events;
     }
 
     /**
@@ -69,12 +77,7 @@ final class InMemoryEventStore implements EventStoreInterface, FirstEventInterfa
      */
     public function nextSeq(): int
     {
-        $max = 0;
-        foreach ($this->events as $event) {
-            $max = max($max, $event->seq);
-        }
-
-        return $max + 1;
+        return $this->maximum + 1;
     }
 
     /**
@@ -85,14 +88,7 @@ final class InMemoryEventStore implements EventStoreInterface, FirstEventInterfa
      */
     public function streams(): array
     {
-        $ids = [];
-        foreach ($this->events as $event) {
-            if (!in_array($event->streamId, $ids, true)) {
-                $ids[] = $event->streamId;
-            }
-        }
-
-        return $ids;
+        return array_values(array_unique(array_column($this->events, 'streamId')));
     }
 
     /**
@@ -107,11 +103,6 @@ final class InMemoryEventStore implements EventStoreInterface, FirstEventInterfa
             $byStream[$event->streamId][] = $event;
         }
 
-        foreach ($byStream as &$events) {
-            usort($events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
-        }
-        unset($events);
-
-        return $byStream;
+        return array_map(ReadPayloads::ordered(...), $byStream);
     }
 }

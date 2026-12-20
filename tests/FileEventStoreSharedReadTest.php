@@ -139,6 +139,81 @@ final class FileEventStoreSharedReadTest extends TestCase
         $store->replayAll();
     }
 
+    public function testNumberingAndWritingBothExcludeASecondReader(): void
+    {
+        $this->seed(['one' => 2]);
+        $other = fopen($this->file, 'r');
+        $steps = [];
+        CountingFile::$onRead = static function () use ($other, &$steps): void {
+            self::assertFalse(flock($other, LOCK_SH | LOCK_NB));
+            $steps[] = 'scan';
+        };
+        CountingFile::$onWrite = static function ($handle, string $bytes) use ($other, &$steps): int {
+            self::assertFalse(flock($other, LOCK_SH | LOCK_NB));
+            $steps[] = 'write';
+
+            return fwrite($handle, $bytes);
+        };
+
+        try {
+            self::assertSame(3, $this->writer()->appendNext('two', 'start', [])->seq);
+            self::assertSame(['scan', 'write'], $steps);
+            self::assertTrue(flock($other, LOCK_SH | LOCK_NB));
+        } finally {
+            CountingFile::$onRead = null;
+            CountingFile::$onWrite = null;
+            fclose($other);
+        }
+    }
+
+    public function testBothWritersRefreshTheTailAfterACompetingAppend(): void
+    {
+        foreach ([false, true] as $v2) {
+            file_put_contents($this->file, '');
+            $make = fn () => new FileEventStore($this->file, deltaLists: ['snapshot' => ['items']], writeV2: $v2);
+            $left = $make();
+            $right = $make();
+            $payload = ['items' => [str_repeat('item', 1000)]];
+            $left->appendNext('one', 'snapshot', $payload);
+            self::assertSame(2, $left->nextSeq());
+            self::assertSame(2, $right->nextSeq());
+            $left->replayWithoutPayload('snapshot', 'one');
+            self::assertSame(2, $right->appendNext('two', 'other', [])->seq);
+            self::assertSame(3, $left->appendNext('one', 'snapshot', $payload)->seq);
+            self::assertSame(4, $right->appendNext('one', 'snapshot', $payload)->seq);
+            self::assertSame([1, 3, 4], array_column($left->replay('one'), 'seq'));
+            self::assertEquals($make()->replayAll(), $right->replayAll());
+            self::assertSame([$payload, $payload, $payload], array_column($make()->replay('one'), 'payload'));
+            if ($v2) {
+                self::assertSame('delta', $this->lastMode());
+            } else {
+                self::assertStringNotContainsString('"codec"', file_get_contents($this->file));
+            }
+        }
+    }
+
+    public function testNumberingSeparatesAValidFinalRowAndRefusesMalformedJsonWithoutWriting(): void
+    {
+        foreach ([false, true] as $v2) {
+            $last = rtrim($this->row('one', 14, 'import'));
+            file_put_contents($this->file, $last);
+            $store = new FileEventStore($this->file, writeV2: $v2);
+            self::assertSame(15, $store->nextSeq());
+            self::assertSame(15, $store->appendNext('one', 'next', [])->seq);
+            self::assertStringStartsWith($last . "\n", file_get_contents($this->file));
+            self::assertSame([14, 15], array_column($store->replay('one'), 'seq'));
+
+            file_put_contents($this->file, '{"seq":', FILE_APPEND);
+            $before = file_get_contents($this->file);
+            try {
+                $store->appendNext('one', 'must-fail', []);
+                self::fail('A malformed tail cannot supply a sequence.');
+            } catch (\JsonException) {
+                self::assertSame($before, file_get_contents($this->file));
+            }
+        }
+    }
+
     public function testShortWritesAreCompletedUnderTheExclusiveLock(): void
     {
         $store = $this->writer();

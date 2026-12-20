@@ -41,9 +41,9 @@ use Milpa\EventStore\FileEventStore;
 
 $store = new FileEventStore('/var/data/orders.jsonl');
 
-// Append: nextSeq() hands out the store-wide monotonic counter, one call per event.
-$store->append(new Event('order-42', 'OrderPlaced', ['total' => 19.99], $store->nextSeq()));
-$store->append(new Event('order-42', 'OrderShipped', ['carrier' => 'DHL'], $store->nextSeq()));
+// The returned event carries the number assigned under the write lock.
+$placed = $store->appendNext('order-42', 'OrderPlaced', ['total' => 19.99]);
+$store->appendNext('order-42', 'OrderShipped', ['carrier' => 'DHL']);
 
 // Replay: every event for one stream, in ascending seq order — never other streams' events.
 foreach ($store->replay('order-42') as $event) {
@@ -83,6 +83,13 @@ Both implement the same five-method `EventStoreInterface` (`append()`, `replay()
 `nextSeq()`, `streams()`, `replayAll()`), verified by one shared contract test suite
 (`EventStoreContractTestCase`) so behavior — sequencing, stream isolation, replay order —
 never drifts between the two.
+
+Both built-in stores implement the optional `SequentialAppendInterface`.
+Use `appendNext()` for concurrent writers. It reads the latest global sequence
+and persists the event under the same exclusive lock. `nextSeq()` observes
+the log without reserving a number. Use `append(Event)` to import a known
+sequence, including historical ties. Writers that assign their own numbers
+must coordinate those imports separately.
 
 ## Reading a large ledger
 
