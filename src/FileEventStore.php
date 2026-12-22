@@ -210,7 +210,7 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
      */
     private function scan($handle, ?string $streamId, ?string $omit, bool $writing = false): StreamRead
     {
-        $stat = fstat($handle) ?: throw new \RuntimeException('Unable to measure the event log.');
+        $stat = LogSnapshot::measure($handle);
         $read = $this->last;
         $this->last = null;
         if (!$read?->serves($streamId, $omit) || !$read->resume($handle, $stat)) {
@@ -220,7 +220,12 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
             $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
             $read = new StreamRead($stat, $streamId, $payloads, $payloads->omission($omit));
         }
-        $lines = LogSnapshot::lines($handle, $writing ? null : $this->path, $stat);
+        $lines = LogSnapshot::lines(
+            $handle,
+            $writing ? null : $this->path,
+            $stat,
+            anchor: $read->anchor($stat['size']),
+        );
         foreach ($read->payloads->rows($lines, $read) as $row) {
             $read->accept($row);
         }

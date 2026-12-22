@@ -86,6 +86,19 @@ final class StreamRead
     }
 
     /**
+     * Capture the immutable start and fingerprint of the line that admitted this tail.
+     * An empty tail is complete at the locked check and needs no second read.
+     *
+     * @return array{int, string|null}|null
+     */
+    public function anchor(int $end): ?array
+    {
+        return $this->lastLength > 0 && $end > $this->offset
+            ? [$this->offset - $this->lastLength, $this->lastHash]
+            : null;
+    }
+
+    /**
      * An append can build on this state only if there is no unread tail.
      *
      * @param resource                             $handle

@@ -35,7 +35,7 @@ final readonly class DeltaWriter
      */
     public function append($handle, Event $event, ?StreamRead $read): ?StreamRead
     {
-        $stat = fstat($handle) ?: throw new \RuntimeException('Unable to measure the event log.');
+        $stat = LogSnapshot::measure($handle);
         if (!$this->writeV2) {
             $line = json_encode($event->toArray(), \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
             // Only appendNext supplies the uncached read of a valid final row without a newline.

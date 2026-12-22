@@ -751,6 +751,32 @@ final class FileEventStoreSharedReadTest extends TestCase
         }
     }
 
+    public function testTheResumptionLineCannotChangeWhileVisitingTheNewTail(): void
+    {
+        $first = $this->row('A', 1, 'before');
+        $tail = $this->row('A', 2, 'end');
+        $edited = $this->row('A', 1, 'edited') . $tail;
+        file_put_contents($this->file, $first);
+        $reader = new FileEventStore($this->path);
+        self::assertCount(1, $reader->replay('A'));
+        file_put_contents($this->file, $tail, \FILE_APPEND);
+        // The first seek checks the old line under lock. Change the anchor
+        // after decoding the new tail, just as verification starts.
+        CountingFile::$onSeek = function () use ($edited): void {
+            CountingFile::$onSeek = function () use ($edited): void {
+                file_put_contents($this->file, $edited);
+            };
+        };
+        try {
+            $reader->replay('A');
+            self::fail('A resumed replay accepted a changed anchor.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('changed', $error->getMessage());
+            self::assertNull(CountingFile::$onSeek);
+        }
+        self::assertSame(['edited', 'end'], array_column($reader->replay('A'), 'type'));
+    }
+
     public function testAnEarlyResultStillVerifiesTheBytesItConsumed(): void
     {
         $this->seed(['A' => 3]);
