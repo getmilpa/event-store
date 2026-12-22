@@ -52,7 +52,9 @@ final class LogSnapshot
                 yield $raw;
             }
         } finally {
-            if ($path !== null) {
+            // An exception trace can keep a suspended generator alive beyond
+            // access(). That read has already failed and its handle is closed.
+            if ($path !== null && \is_resource($handle)) {
                 self::verify($handle, $path, $stat, $start, $before, hash_final($hash));
             }
         }

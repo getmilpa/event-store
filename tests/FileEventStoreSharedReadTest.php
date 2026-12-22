@@ -751,6 +751,24 @@ final class FileEventStoreSharedReadTest extends TestCase
         }
     }
 
+    public function testAnEarlyResultStillVerifiesTheBytesItConsumed(): void
+    {
+        $this->seed(['A' => 3]);
+        $reader = new FileEventStore($this->path);
+        CountingFile::$onSeek = function (): void {
+            $bytes = file_get_contents($this->file);
+            file_put_contents($this->file, str_replace('seeded', 'edited', $bytes));
+        };
+        try {
+            $reader->first('A', 'seeded');
+            self::fail('An overwritten opener was returned.');
+        } catch (\RuntimeException $error) {
+            self::assertSame('Event log changed during replay.', $error->getMessage());
+        }
+        self::assertNull(CountingFile::$onSeek);
+        self::assertSame(1, $reader->first('A', 'edited')?->seq);
+    }
+
     public function testFirstOfAMissingLogIsNull(): void
     {
         self::assertNull((new FileEventStore($this->file . '.missing'))->first('A', 'opened'));
