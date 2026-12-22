@@ -35,6 +35,8 @@ final class DeltaCodec
     /** @var array<string, array<string, array<string, Base>>> */
     private array $bases = [];
 
+    private ?RepeatedItems $legacy = null;
+
     /** @param array<string, list<string>> $deltaLists optional exact list policy by event type */
     public function __construct(private readonly array $deltaLists = [])
     {
@@ -55,24 +57,44 @@ final class DeltaCodec
             if (strspn($raw, " \r\n\t") === \strlen($raw)) {
                 return null;
             }
-            $row = json_decode($raw, true, flags: \JSON_THROW_ON_ERROR);
+            $reused = $this->legacy?->read($raw);
+            $row = $reused ?? json_decode($raw, true, flags: \JSON_THROW_ON_ERROR);
             if (!\is_array($row)) {
                 return null;
             }
-            if (!\array_key_exists('v', $row) && !\array_key_exists('codec', $row)) {
-                if (\is_string($row['stream_id'] ?? null) && \is_string($row['type'] ?? null)) {
-                    unset($this->bases[$row['stream_id']][$row['type']]);
-                }
+            if (\array_key_exists('v', $row) || \array_key_exists('codec', $row)) {
+                $this->legacy = null;
 
-                return $row;
+                return $this->expand($row, $raw);
             }
 
-            return $this->expand($row, $raw);
+            return $this->unversioned($row, $reused === null && \strlen($raw) <= 2 * 1024 * 1024);
         } catch (\Throwable $error) {
             $this->bases = [];
+            $this->legacy = null;
 
             throw $error;
         }
+    }
+
+    /**
+     * Even a fast v1 read breaks any versioned chain for this identity.
+     *
+     * @param array<string, mixed> $row
+     *
+     * @return array<string, mixed>
+     */
+    private function unversioned(array $row, bool $remember): array
+    {
+        if (\is_string($row['stream_id'] ?? null) && \is_string($row['type'] ?? null)) {
+            unset($this->bases[$row['stream_id']][$row['type']]);
+            // Only shortest round-trippable floating point representations may supply a shortcut.
+            if ($remember && isset($this->deltaLists[$row['type']]) && ini_get('serialize_precision') === '-1') {
+                $this->legacy = new RepeatedItems($row, $this->deltaLists[$row['type']]);
+            }
+        }
+
+        return $row;
     }
 
     /**

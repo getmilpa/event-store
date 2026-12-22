@@ -177,6 +177,47 @@ final class DeltaCodecTest extends TestCase
         $codec->decode(self::json(self::delta()));
     }
 
+    public function testRepeatedLegacyItemsAreEquivalentToDecodingTheUnmodifiedRecord(): void
+    {
+        $codec = new DeltaCodec(['entry' => ['items', 'other']]);
+        $item = ['text' => str_repeat("✓\"\\/", 1200), 'values' => [-0.0, '1', 1, true, null]];
+        $row = [
+            'stream_id' => 'one', 'type' => 'entry', 'seq' => 1,
+            'payload' => ['items' => [$item, 'tail'], 'other' => [$item], 'tag' => 'yes'],
+        ];
+        $raw = json_encode($row, \JSON_UNESCAPED_SLASHES | \JSON_PRESERVE_ZERO_FRACTION | \JSON_THROW_ON_ERROR);
+        $token = json_encode($item, \JSON_UNESCAPED_SLASHES | \JSON_PRESERVE_ZERO_FRACTION | \JSON_THROW_ON_ERROR);
+        foreach ([
+            $raw . "\r\n",
+            str_replace('"tail"', '"changed"', $raw),
+            str_replace('"one"', '"two"', $raw),
+            str_replace('"tag":"yes"', '"tag":1,"tag":2', $raw),
+            str_replace('"items":[', '"items":null,"items":[', $raw),
+            str_replace('"items":[', '"extra":{"items":[42]},"items":[', $raw),
+            str_replace('"payload":', '"extra":{"items":[' . $token . ']},"payload":', $raw),
+            str_replace('"items":[', '"items" : [', $raw),
+            str_replace('"items":[', '"\u0069tems":[', $raw),
+            str_replace('"items":[' . $token . ',"tail"]', '"items":null', $raw),
+            str_replace('"tag":"yes"', '"tag":9223372036854775808', $raw),
+            str_replace('true', 'false', $raw),
+        ] as $candidate) {
+            $codec->decode($raw);
+            self::assertSame(serialize(json_decode($candidate, true, flags: \JSON_THROW_ON_ERROR)), serialize($codec->decode($candidate)));
+        }
+        foreach (['"v":null', '"codec":null', '"v":2', '"v":9'] as $reserved) {
+            $codec->decode($raw);
+            try {
+                $codec->decode('{' . $reserved . ',' . substr($raw, 1));
+                self::fail('A reserved envelope bypassed physical validation.');
+            } catch (CorruptEventException) {
+                self::assertNull((new \ReflectionProperty($codec, 'legacy'))->getValue($codec));
+            }
+        }
+        $codec->decode($raw);
+        $this->expectException(\JsonException::class);
+        $codec->decode(substr($raw, 0, -1));
+    }
+
     public function testInterleavingAndEscapesDoNotChangeKeysOrAddresses(): void
     {
         $codec = new DeltaCodec();
