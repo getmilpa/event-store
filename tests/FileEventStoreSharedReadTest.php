@@ -293,7 +293,7 @@ final class FileEventStoreSharedReadTest extends TestCase
         CountingFile::$read = 0;
         $again = $store->replay('A');
 
-        self::assertSame(filesize($this->file), $whole, 'the first replay reads the whole log');
+        self::assertSame(3 * filesize($this->file), $whole, 'one decode between two bounded byte checks');
         self::assertCount(40, $again);
         self::assertSame($first[0], $again[0], 'the same Event objects, not a second decoded copy');
         self::assertLessThan(200, CountingFile::$read, 'only the last line is read again, to recognise the file');
@@ -516,11 +516,11 @@ final class FileEventStoreSharedReadTest extends TestCase
 
         self::assertSame(['by' => 'a'], $opening?->payload);
         // The stream buffer reads ahead in chunks of 8 KiB; the log is ~400 KiB.
-        self::assertLessThanOrEqual($upTo + 8192, CountingFile::$read, 'no further than the chunk that holds the opening');
+        self::assertLessThanOrEqual(2 * ($upTo + 8192), CountingFile::$read, 'both the search and verification stop at the opening chunk');
 
         CountingFile::$read = 0;
         self::assertNull($store->first('A', 'closed'));
-        self::assertSame(filesize($this->file), CountingFile::$read, 'a type the stream never recorded is looked for to the end');
+        self::assertSame(2 * filesize($this->file), CountingFile::$read, 'an absent type requires a full search and verification');
     }
 
     /**
@@ -668,7 +668,7 @@ final class FileEventStoreSharedReadTest extends TestCase
         self::assertNull($last->getValue($store));
     }
 
-    public function testTheSharedLockCoversDiscoveryProjectionAndReplay(): void
+    public function testAWriterDoesNotWaitForDiscoveryProjectionOrReplay(): void
     {
         $this->seed(['A' => 3]);
         $reader = new FileEventStore($this->path);
@@ -685,7 +685,10 @@ final class FileEventStoreSharedReadTest extends TestCase
                 CountingFile::$onRead = static function () use ($other): void {
                     self::assertTrue(flock($other, LOCK_SH | LOCK_NB), 'a second reader can enter');
                     flock($other, LOCK_UN);
-                    self::assertFalse(flock($other, LOCK_EX | LOCK_NB), 'a writer must wait');
+                    $start = hrtime(true);
+                    self::assertTrue(flock($other, LOCK_EX | LOCK_NB), 'only the snapshot boundary needs the lock');
+                    self::assertLessThan(10_000_000, hrtime(true) - $start);
+                    flock($other, LOCK_UN);
                 };
                 $read();
                 self::assertNull(CountingFile::$onRead, 'the control ran while the reader held the file');
@@ -696,6 +699,100 @@ final class FileEventStoreSharedReadTest extends TestCase
             CountingFile::$onRead = null;
             fclose($other);
         }
+    }
+
+    public function testAnAppendBetweenTheBoundaryAndTheFirstRecordBelongsToTheNextRead(): void
+    {
+        foreach (['replay', 'projected', 'all', 'streams', 'first', 'next'] as $route) {
+            $this->seed(['A' => 2]);
+            $reader = new FileEventStore($this->path);
+            CountingFile::$onRead = function () use ($route): void {
+                $writer = new FileEventStore($this->file);
+                self::assertSame(3, $writer->appendNext($route === 'streams' ? 'B' : 'A', 'late', [])->seq);
+            };
+            match ($route) {
+                'replay' => self::assertCount(2, $reader->replay('A')),
+                'projected' => self::assertCount(2, $reader->replayWithoutPayload('seeded')['A']),
+                'all' => self::assertCount(2, $reader->replayAll()['A']),
+                'streams' => self::assertSame(['A'], $reader->streams()),
+                'first' => self::assertNull($reader->first('A', 'late')),
+                'next' => self::assertSame(3, $reader->nextSeq()),
+            };
+            self::assertNull(CountingFile::$onRead);
+            self::assertSame(4, $reader->nextSeq());
+        }
+    }
+
+    public function testChangingTheSnapshotFailsClosedEvenWithTheSameSizeAndLastLine(): void
+    {
+        $reader = new FileEventStore($this->path);
+        $first = $this->row('A', 1, 'before');
+        $last = $this->row('A', 2, 'end');
+        $updated = $this->row('A', 1, 'edited') . $last;
+        foreach (['overwrite', 'truncate', 'replace'] as $fault) {
+            file_put_contents($this->file, $first . $last);
+            CountingFile::$onSeek = function () use ($fault, $updated): void {
+                if ($fault === 'replace') {
+                    file_put_contents($this->file . '.new', $updated);
+                    rename($this->file . '.new', $this->file);
+                } else {
+                    file_put_contents($this->file, $fault === 'overwrite' ? $updated : '');
+                }
+            };
+            try {
+                $reader->replayAll();
+                self::fail('An invalid snapshot was published.');
+            } catch (\RuntimeException) {
+                self::assertNull(CountingFile::$onSeek);
+                self::assertNull((new \ReflectionProperty($reader, 'last'))->getValue($reader));
+            }
+            file_put_contents($this->file, $updated);
+            self::assertSame(['edited', 'end'], array_column($reader->replay('A'), 'type'));
+        }
+    }
+
+    public function testTheResumptionLineCannotChangeWhileVisitingTheNewTail(): void
+    {
+        $first = $this->row('A', 1, 'before');
+        $tail = $this->row('A', 2, 'end');
+        $edited = $this->row('A', 1, 'edited') . $tail;
+        file_put_contents($this->file, $first);
+        $reader = new FileEventStore($this->path);
+        self::assertCount(1, $reader->replay('A'));
+        file_put_contents($this->file, $tail, \FILE_APPEND);
+        // The first seek checks the old line under lock. Change the anchor
+        // after decoding the new tail, just as verification starts.
+        CountingFile::$onSeek = function () use ($edited): void {
+            CountingFile::$onSeek = function () use ($edited): void {
+                file_put_contents($this->file, $edited);
+            };
+        };
+        try {
+            $reader->replay('A');
+            self::fail('A resumed replay accepted a changed anchor.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('changed', $error->getMessage());
+            self::assertNull(CountingFile::$onSeek);
+        }
+        self::assertSame(['edited', 'end'], array_column($reader->replay('A'), 'type'));
+    }
+
+    public function testAnEarlyResultStillVerifiesTheBytesItConsumed(): void
+    {
+        $this->seed(['A' => 3]);
+        $reader = new FileEventStore($this->path);
+        CountingFile::$onSeek = function (): void {
+            $bytes = file_get_contents($this->file);
+            file_put_contents($this->file, str_replace('seeded', 'edited', $bytes));
+        };
+        try {
+            $reader->first('A', 'seeded');
+            self::fail('An overwritten opener was returned.');
+        } catch (\RuntimeException $error) {
+            self::assertSame('Event log changed during replay.', $error->getMessage());
+        }
+        self::assertNull(CountingFile::$onSeek);
+        self::assertSame(1, $reader->first('A', 'edited')?->seq);
     }
 
     public function testFirstOfAMissingLogIsNull(): void
@@ -741,6 +838,7 @@ final class CountingFile
     public static int $read = 0;
 
     public static ?\Closure $onRead = null;
+    public static ?\Closure $onSeek = null;
     public static ?\Closure $onWrite = null;
     public static bool $flush = true;
 
@@ -793,6 +891,10 @@ final class CountingFile
 
     public function stream_seek(int $offset, int $whence): bool
     {
+        $probe = self::$onSeek;
+        self::$onSeek = null;
+        $probe?->__invoke();
+
         return fseek($this->handle, $offset, $whence) === 0;
     }
 

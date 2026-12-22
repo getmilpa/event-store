@@ -177,6 +177,47 @@ final class DeltaCodecTest extends TestCase
         $codec->decode(self::json(self::delta()));
     }
 
+    public function testRepeatedLegacyItemsAreEquivalentToDecodingTheUnmodifiedRecord(): void
+    {
+        $codec = new DeltaCodec(['entry' => ['items', 'other']]);
+        $item = ['text' => str_repeat("✓\"\\/", 1200), 'values' => [-0.0, '1', 1, true, null]];
+        $row = [
+            'stream_id' => 'one', 'type' => 'entry', 'seq' => 1,
+            'payload' => ['items' => [$item, 'tail'], 'other' => [$item], 'tag' => 'yes'],
+        ];
+        $raw = json_encode($row, \JSON_UNESCAPED_SLASHES | \JSON_PRESERVE_ZERO_FRACTION | \JSON_THROW_ON_ERROR);
+        $token = json_encode($item, \JSON_UNESCAPED_SLASHES | \JSON_PRESERVE_ZERO_FRACTION | \JSON_THROW_ON_ERROR);
+        foreach ([
+            $raw . "\r\n",
+            str_replace('"tail"', '"changed"', $raw),
+            str_replace('"one"', '"two"', $raw),
+            str_replace('"tag":"yes"', '"tag":1,"tag":2', $raw),
+            str_replace('"items":[', '"items":null,"items":[', $raw),
+            str_replace('"items":[', '"extra":{"items":[42]},"items":[', $raw),
+            str_replace('"payload":', '"extra":{"items":[' . $token . ']},"payload":', $raw),
+            str_replace('"items":[', '"items" : [', $raw),
+            str_replace('"items":[', '"\u0069tems":[', $raw),
+            str_replace('"items":[' . $token . ',"tail"]', '"items":null', $raw),
+            str_replace('"tag":"yes"', '"tag":9223372036854775808', $raw),
+            str_replace('true', 'false', $raw),
+        ] as $candidate) {
+            $codec->decode($raw);
+            self::assertSame(serialize(json_decode($candidate, true, flags: \JSON_THROW_ON_ERROR)), serialize($codec->decode($candidate)));
+        }
+        foreach (['"v":null', '"codec":null', '"v":2', '"v":9'] as $reserved) {
+            $codec->decode($raw);
+            try {
+                $codec->decode('{' . $reserved . ',' . substr($raw, 1));
+                self::fail('A reserved envelope bypassed physical validation.');
+            } catch (CorruptEventException) {
+                self::assertNull((new \ReflectionProperty($codec, 'legacy'))->getValue($codec));
+            }
+        }
+        $codec->decode($raw);
+        $this->expectException(\JsonException::class);
+        $codec->decode(substr($raw, 0, -1));
+    }
+
     public function testInterleavingAndEscapesDoNotChangeKeysOrAddresses(): void
     {
         $codec = new DeltaCodec();
@@ -190,6 +231,92 @@ final class DeltaCodecTest extends TestCase
         $row = $codec->decode(self::json(self::delta()));
         self::assertSame(['z' => 'before', 'items' => ['α', 'x', 'b'], 'a' => 'after'], $row['payload']);
         self::assertSame(['stream_id', 'type', 'payload', 'seq', 'recorded_at'], array_keys($row));
+    }
+
+    public function testDigestIncludesSignsTypesAndObjectOrderInEverySpan(): void
+    {
+        $prefix = [-0.0, '1'];
+        $suffix = [['b' => 1, 'a' => 0.0]];
+        $middle = ['α/雪', 1, 0.0];
+        $before = [...$prefix, ...$suffix];
+        $after = [...$prefix, ...$middle, ...$suffix];
+        $delta = self::delta();
+        $delta['codec']['items'] = [
+            'base_sha256' => self::digest($before),
+            'prefix' => 2,
+            'middle' => $middle,
+            'result_sha256' => self::digest($after),
+        ] + $delta['codec']['items'];
+
+        $codec = new DeltaCodec();
+        $codec->decode(self::json(self::literal($before)));
+        $restored = $codec->decode(self::json($delta));
+        self::assertSame(self::json($after), self::json($restored['payload']['items']));
+
+        foreach ([0 => 0.0, 1 => 1, 3 => '1', 4 => -0.0, 5 => ['a' => 0.0, 'b' => 1]] as $slot => $replacement) {
+            $wrong = $after;
+            $wrong[$slot] = $replacement;
+            $delta['codec']['items']['result_sha256'] = self::digest($wrong);
+            $codec->decode(self::json(self::literal($before)));
+            try {
+                $codec->decode(self::json($delta));
+                self::fail('Accepted a different canonical value.');
+            } catch (CorruptEventException $error) {
+                self::assertSame('Invalid event list digest.', $error->getMessage());
+            }
+        }
+    }
+
+    public function testEscapedQuotesAndColonsCannotMaskDuplicateNamesInsideAList(): void
+    {
+        $codec = new DeltaCodec();
+        foreach (range(0, 12) as $slashes) {
+            $value = str_repeat('\\', $slashes) . '":":' . str_repeat('\\', $slashes);
+            $literal = self::literal([[$value => $value, 'key' => 1]]);
+            $raw = self::json($literal);
+            self::assertSame($literal['payload'], $codec->decode($raw)['payload']);
+            try {
+                $codec->decode(str_replace('"key":1', '"k\u0065y" : 0, "key":1', $raw));
+                self::fail('Accepted a duplicate member.');
+            } catch (CorruptEventException $error) {
+                self::assertSame('Invalid event duplicate member.', $error->getMessage());
+            }
+        }
+    }
+
+    public function testTheOnlyCheckpointBelongsToTheLatestVerifiedBase(): void
+    {
+        $codec = new DeltaCodec();
+        $bases = new \ReflectionProperty($codec, 'bases');
+        $active = static fn (): array => $bases->getValue($codec)['one']['entry']['items'];
+        $codec->decode(self::json(self::literal()));
+        $first = \WeakReference::create($active()['context']);
+        $restored = $codec->decode(self::json(self::delta()));
+        self::assertNull($first->get());
+        self::assertSame(array_map(self::json(...), $restored['payload']['items']), $active()['json']);
+
+        $next = self::delta(3);
+        $next['codec']['items'] = [
+            'prefix' => 3,
+            'base_seq' => 2,
+            'base_sha256' => $active()['hash'],
+            'suffix' => 0,
+            'result_sha256' => self::digest(['α', 'x', 'b', 'x']),
+        ] + $next['codec']['items'];
+        $copy = clone $codec;
+        self::assertSame(['α', 'x', 'b', 'x'], $codec->decode(self::json($next))['payload']['items']);
+        self::assertSame(['α', 'x', 'b', 'x'], $copy->decode(self::json($next))['payload']['items']);
+
+        $checkpoint = \WeakReference::create($active()['context']);
+        $codec->decode('{"stream_id":"one","type":"entry","payload":{},"seq":4}');
+        self::assertNull($checkpoint->get());
+        $codec->decode(self::json(self::literal()));
+        try {
+            $codec->decode(self::json($next));
+            self::fail('A stale checkpoint was accepted.');
+        } catch (CorruptEventException) {
+            self::assertSame([], $bases->getValue($codec));
+        }
     }
 
     public function testOnlyTheLastPhysicalBaseCanBeUsedEvenWhenItsSequenceIsLower(): void

@@ -35,15 +35,11 @@ final readonly class DeltaWriter
      */
     public function append($handle, Event $event, ?StreamRead $read): ?StreamRead
     {
-        $stat = fstat($handle);
-        if ($stat === false) {
-            throw new \RuntimeException('Unable to measure the event log.');
-        }
+        $stat = LogSnapshot::measure($handle);
         if (!$this->writeV2) {
             $line = json_encode($event->toArray(), \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
             // Only appendNext supplies the uncached read of a valid final row without a newline.
-            $separator = $read?->complete() === false ? "\n" : '';
-            self::write($handle, $stat['size'], $separator . $line . "\n");
+            self::write($handle, $stat['size'], $read?->complete() === false ? "\n{$line}\n" : "{$line}\n");
 
             return $read?->complete() ? $read : null;
         }
@@ -55,13 +51,9 @@ final readonly class DeltaWriter
         }
         $codec = $read?->payloads->codec ?? new DeltaCodec($this->deltaLists);
         $raw = $codec->encode($event, $read !== null && $event->seq > $read->maxSeq()) . "\n";
-        $row = $codec->decode($raw);
-        if ($row === null) {
-            throw new CorruptEventException('Unable to recover the encoded event.');
-        }
+        $row = $codec->decode($raw) ?? throw new CorruptEventException('Unable to recover the encoded event.');
 
-        $separator = $read === null && !self::terminated($handle) ? "\n" : '';
-        self::write($handle, $stat['size'], $separator . $raw);
+        self::write($handle, $stat['size'], $read === null && !self::terminated($handle) ? "\n" . $raw : $raw);
         $read?->advance($raw);
         $read?->accept($row);
 
@@ -92,11 +84,8 @@ final readonly class DeltaWriter
         $length = \strlen($bytes);
         $offset = 0;
         while ($offset < $length) {
-            $written = fwrite($handle, $offset === 0 ? $bytes : substr($bytes, $offset));
-            if ($written === false || $written === 0) {
-                throw new \RuntimeException('Incomplete event log write.');
-            }
-            $offset += $written;
+            $offset += fwrite($handle, $offset === 0 ? $bytes : substr($bytes, $offset))
+                ?: throw new \RuntimeException('Incomplete event log write.');
         }
         if (!fflush($handle) || (fstat($handle)['size'] ?? null) !== $size + $length) {
             throw new \RuntimeException('Unconfirmed event log write.');
