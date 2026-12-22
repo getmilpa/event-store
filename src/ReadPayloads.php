@@ -129,37 +129,28 @@ final class ReadPayloads
      */
     public function decode(array $row, ?string $omit): Event
     {
-        $event = self::event($row);
-        if ($event->type === $omit || empty($this->fields[$event->type])) {
-            return $omit === null ? $event : self::project($event, $omit);
-        }
-
-        $payload = $event->payload;
-        foreach ($this->fields[$event->type] as $field) {
-            $values = $payload[$field] ?? null;
-            if (\is_array($values) && array_is_list($values)) {
-                $payload[$field] = array_map(
-                    fn (mixed $item): mixed => $this->intern($event->streamId, $field, $item),
-                    $values,
-                );
-            }
-        }
-
-        return new Event($event->streamId, $event->type, $payload, $event->seq, $event->recordedAt);
-    }
-
-    /**
-     * Check the four required fields before projection. Event::fromArray() handles the
-     * optional observation, including older rows written before it existed.
-     *
-     * @param array<string, mixed> $row
-     */
-    private static function event(array $row): Event
-    {
+        // Check all four required fields before any projection. fromArray()
+        // handles the optional observation, including rows that predate it.
         if (!isset($row['stream_id'], $row['type'], $row['payload'], $row['seq'])
             || !\is_string($row['stream_id']) || !\is_string($row['type'])
             || !\is_array($row['payload']) || !\is_int($row['seq'])) {
             throw new \TypeError('Invalid event identity, payload or sequence.');
+        }
+
+        if ($row['type'] === $omit) {
+            $row['payload'] = [];
+        } else {
+            foreach ($this->fields[$row['type']] ?? [] as $field) {
+                $values = $row['payload'][$field] ?? null;
+                if (\is_array($values) && array_is_list($values)) {
+                    $row['payload'][$field] = $this->codec->pool(
+                        $row,
+                        $field,
+                        $values,
+                        fn (mixed $item): mixed => $this->intern($row['stream_id'], $field, $item),
+                    );
+                }
+            }
         }
 
         return Event::fromArray($row);
@@ -179,10 +170,6 @@ final class ReadPayloads
      */
     private function intern(string $stream, string $field, mixed $value): mixed
     {
-        if (!\is_array($value) && !\is_string($value)) {
-            return $value;
-        }
-
         $encoded = serialize($value);
         $key = hash('xxh128', $encoded, true);
         $known = $this->items[$stream][$field][$key] ?? null;
@@ -191,7 +178,8 @@ final class ReadPayloads
         }
 
         $cost = \strlen($encoded) + \strlen($stream) + \strlen($field);
-        if ($this->entries < self::MAX_ENTRIES && $this->bytes + $cost <= self::MAX_BYTES) {
+        if ((\is_array($value) || \is_string($value))
+            && $this->entries < self::MAX_ENTRIES && $this->bytes + $cost <= self::MAX_BYTES) {
             $this->items[$stream][$field][$key] = $value;
             $this->bytes += $cost;
             ++$this->entries;

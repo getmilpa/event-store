@@ -243,6 +243,41 @@ final class DeltaCodecTest extends TestCase
         }
     }
 
+    public function testTheOnlyCheckpointBelongsToTheLatestVerifiedBase(): void
+    {
+        $codec = new DeltaCodec();
+        $bases = new \ReflectionProperty($codec, 'bases');
+        $active = static fn (): array => $bases->getValue($codec)['one']['entry']['items'];
+        $codec->decode(self::json(self::literal()));
+        $first = \WeakReference::create($active()['context']);
+        $restored = $codec->decode(self::json(self::delta()));
+        self::assertNull($first->get());
+        self::assertSame(array_map(self::json(...), $restored['payload']['items']), $active()['json']);
+
+        $next = self::delta(3);
+        $next['codec']['items'] = [
+            'prefix' => 3,
+            'base_seq' => 2,
+            'base_sha256' => $active()['hash'],
+            'suffix' => 0,
+            'result_sha256' => self::digest(['α', 'x', 'b', 'x']),
+        ] + $next['codec']['items'];
+        $copy = clone $codec;
+        self::assertSame(['α', 'x', 'b', 'x'], $codec->decode(self::json($next))['payload']['items']);
+        self::assertSame(['α', 'x', 'b', 'x'], $copy->decode(self::json($next))['payload']['items']);
+
+        $checkpoint = \WeakReference::create($active()['context']);
+        $codec->decode('{"stream_id":"one","type":"entry","payload":{},"seq":4}');
+        self::assertNull($checkpoint->get());
+        $codec->decode(self::json(self::literal()));
+        try {
+            $codec->decode(self::json($next));
+            self::fail('A stale checkpoint was accepted.');
+        } catch (CorruptEventException) {
+            self::assertSame([], $bases->getValue($codec));
+        }
+    }
+
     public function testOnlyTheLastPhysicalBaseCanBeUsedEvenWhenItsSequenceIsLower(): void
     {
         $codec = new DeltaCodec();

@@ -18,7 +18,10 @@ namespace Milpa\EventStore;
  * A single physical pass over a JSONL log. Keep only the last verified value of each
  * (stream, type, field). A v1 row or an absent field ends that field's chain.
  *
- * @phpstan-type Base array{seq: int, hash: string, items: list<mixed>, depth: int, bytes: int}
+ * @phpstan-type Base array{
+ *     seq: int, hash: string, items: list<mixed>, depth: int, bytes: int,
+ *     json: list<string>, context: \HashContext, prefix: int, suffix: int
+ * }
  */
 final class DeltaCodec
 {
@@ -82,10 +85,8 @@ final class DeltaCodec
     {
         $row = $event->toArray();
         $codec = [];
-        foreach ($this->deltaLists[$event->type] ?? [] as $field) {
-            if (!\array_key_exists($field, $event->payload)) {
-                continue;
-            }
+        // Preserve policy order even when the physical payload uses a different key order.
+        foreach (array_intersect($this->deltaLists[$event->type] ?? [], array_keys($event->payload)) as $field) {
             $codec[$field] = self::specification(
                 $event->payload[$field],
                 $confirmed ? ($this->bases[$event->streamId][$event->type][$field] ?? null) : null,
@@ -109,8 +110,7 @@ final class DeltaCodec
     private function expand(array $row, string $raw): array
     {
         DeltaDomain::envelope($row, $raw, $this->deltaLists);
-        $stream = $row['stream_id'];
-        $type = $row['type'];
+        ['stream_id' => $stream, 'type' => $type] = $row;
         $next = [];
         foreach ($row['codec'] as $field => $spec) {
             DeltaDomain::check(\array_key_exists($field, $row['payload']), 'missing field');
@@ -136,45 +136,114 @@ final class DeltaCodec
     private static function restore(mixed $spec, mixed $value, int $seq, ?array $base): array
     {
         DeltaDomain::check(\is_array($spec), 'specification');
-        $depth = 0;
-        $bytes = 0;
         if (($spec['mode'] ?? null) === 'literal') {
             DeltaDomain::keys($spec, ['mode', 'sha256']);
-            $hash = $spec['sha256'];
-        } else {
-            DeltaDomain::keys($spec, self::DELTA);
-            DeltaDomain::check($spec['mode'] === 'delta' && $value === null, 'placeholder');
-            DeltaDomain::check($base !== null && $base['depth'] < self::MAX_DELTA_DEPTH, 'missing or exhausted base');
-            DeltaDomain::check($spec['base_seq'] === $base['seq'] && $base['seq'] < $seq, 'base sequence');
-            DeltaDomain::check($spec['base_sha256'] === $base['hash'], 'base digest');
-            $value = self::splice($base['items'], $spec['prefix'], $spec['suffix'], $spec['middle']);
-            $hash = $spec['result_sha256'];
-            $depth = $base['depth'] + 1;
-            $bytes = self::cost($base, $spec);
-        }
-        $items = self::items($value);
-        DeltaDomain::check($hash === hash('sha256', self::listBytes($items)), 'list digest');
+            $items = self::items($value);
 
-        return ['seq' => $seq, 'hash' => $hash, 'items' => $items, 'depth' => $depth, 'bytes' => $bytes];
+            return self::verified($seq, $spec['sha256'], $items, array_map(self::canonical(...), $items));
+        }
+        DeltaDomain::keys($spec, self::DELTA);
+        DeltaDomain::check($spec['mode'] === 'delta' && $value === null, 'placeholder');
+        DeltaDomain::check($base !== null && $base['depth'] < self::MAX_DELTA_DEPTH, 'missing or exhausted base');
+        DeltaDomain::check($spec['base_seq'] === $base['seq'] && $base['seq'] < $seq, 'base sequence');
+        DeltaDomain::check($spec['base_sha256'] === $base['hash'], 'base digest');
+
+        return self::splice($base, $spec, $seq);
     }
 
     /**
-     * Check lengths before allocating the result. Subtract only after bounding the prefix.
+     * Check lengths before allocating the result. The value and its canonical
+     * representation share the same two slices. Encode only the new middle.
      *
-     * @param list<mixed> $items
+     * @param Base                 $base
+     * @param array<string, mixed> $spec
+     *
+     * @return Base
+     */
+    private static function splice(array $base, array $spec, int $seq): array
+    {
+        ['prefix' => $prefix, 'suffix' => $suffix] = $spec;
+        DeltaDomain::check(\is_int($prefix) && $prefix >= 0 && \is_int($suffix) && $suffix >= 0, 'span');
+        $size = \count($base['items']);
+        DeltaDomain::check($suffix <= $size - $prefix, 'overlap');
+        $middle = self::items($spec['middle']);
+        $length = $prefix + \count($middle) + $suffix;
+        DeltaDomain::check($length > 0 && $length <= self::MAX_LIST_ITEMS, 'result length');
+        $join = static fn (array $old, array $new): array => array_merge(
+            \array_slice($old, 0, $prefix),
+            $new,
+            \array_slice($old, $size - $suffix),
+        );
+
+        return self::verified(
+            $seq,
+            $spec['result_sha256'],
+            $join($base['items'], $middle),
+            $join($base['json'], array_map(self::canonical(...), $middle)),
+            $prefix,
+            $suffix,
+            $base['depth'] + 1,
+            self::cost($base, $spec),
+            $prefix === $size ? $base['context'] : null,
+        );
+    }
+
+    /**
+     * A checkpoint stops just before the closing bracket. Only a complete
+     * prefix can extend it. Copy the context before either appending or
+     * closing so a rejected digest never advances a published base.
+     *
+     * @param list<mixed>  $items
+     * @param list<string> $json
+     *
+     * @return Base
+     */
+    private static function verified(
+        int $seq,
+        mixed $hash,
+        array $items,
+        array $json,
+        int $prefix = 0,
+        int $suffix = 0,
+        int $depth = 0,
+        int $bytes = 0,
+        ?\HashContext $previous = null,
+    ): array {
+        // Account for both brackets and exactly one comma between adjacent items.
+        $length = 1 + max(1, \count($json)) + array_sum(array_map(\strlen(...), $json));
+        DeltaDomain::check($length <= self::MAX_FIELD_BYTES, 'list bytes');
+        $context = $previous === null ? hash_init('sha256') : hash_copy($previous);
+        for ($i = $previous === null ? 0 : $prefix; isset($json[$i]); ++$i) {
+            hash_update($context, $i === 0 ? '[' : ',');
+            hash_update($context, $json[$i]);
+        }
+        $closed = hash_copy($context);
+        hash_update($closed, $json === [] ? '[]' : ']');
+        DeltaDomain::check($hash === hash_final($closed), 'list digest');
+
+        return compact('seq', 'hash', 'items', 'depth', 'bytes', 'json', 'context', 'prefix', 'suffix');
+    }
+
+    /**
+     * The inherited spans already share their values with the preceding row.
+     * Only the inserted span needs admission to the optional read-local pool.
+     *
+     * @internal
+     *
+     * @param array<string, mixed>   $row
+     * @param list<mixed>            $items
+     * @param \Closure(mixed): mixed $intern
      *
      * @return list<mixed>
      */
-    private static function splice(array $items, mixed $prefix, mixed $suffix, mixed $middle): array
+    public function pool(array $row, string $field, array $items, \Closure $intern): array
     {
-        DeltaDomain::check(\is_int($prefix) && $prefix >= 0 && \is_int($suffix) && $suffix >= 0, 'span');
-        $size = \count($items);
-        DeltaDomain::check($suffix <= $size - $prefix, 'overlap');
-        $middle = self::items($middle);
-        $length = $prefix + \count($middle) + $suffix;
-        DeltaDomain::check($length > 0 && $length <= self::MAX_LIST_ITEMS, 'result length');
+        $base = $this->bases[$row['stream_id']][$row['type']][$field] ?? ['prefix' => 0, 'suffix' => 0];
+        for ($i = $base['prefix']; $i < \count($items) - $base['suffix']; ++$i) {
+            $items[$i] = $intern($items[$i]);
+        }
 
-        return array_merge(\array_slice($items, 0, $prefix), $middle, \array_slice($items, $size - $suffix));
+        return $items;
     }
 
     /**
@@ -187,7 +256,8 @@ final class DeltaCodec
     private static function specification(mixed $value, ?array $base): array
     {
         $items = self::items($value);
-        $bytes = self::listBytes($items);
+        $bytes = self::canonical($items);
+        DeltaDomain::check(\strlen($bytes) <= self::MAX_FIELD_BYTES, 'list bytes');
         $literal = ['mode' => 'literal', 'sha256' => hash('sha256', $bytes)];
         if ($items === [] || $base === null || $base['depth'] >= self::MAX_DELTA_DEPTH) {
             return $literal;
@@ -216,17 +286,9 @@ final class DeltaCodec
      */
     private static function difference(array $base, array $items, string $hash): array
     {
-        $old = $base['items'];
-        $limit = min(\count($old), \count($items));
-        $prefix = 0;
-        $suffix = 0;
-        while ($prefix < $limit && serialize($old[$prefix]) === serialize($items[$prefix])) {
-            ++$prefix;
-        }
-        while ($suffix < $limit - $prefix
-            && serialize($old[\count($old) - $suffix - 1]) === serialize($items[\count($items) - $suffix - 1])) {
-            ++$suffix;
-        }
+        $limit = min(\count($base['items']), \count($items));
+        $prefix = self::shared($base['items'], $items, $limit);
+        $suffix = self::shared(array_reverse($base['items']), array_reverse($items), $limit - $prefix);
 
         return [
             'mode' => 'delta',
@@ -239,21 +301,26 @@ final class DeltaCodec
         ];
     }
 
+    /**
+     * @param list<mixed> $old
+     * @param list<mixed> $items
+     */
+    private static function shared(array $old, array $items, int $limit): int
+    {
+        $i = 0;
+        while ($i < $limit && serialize($old[$i]) === serialize($items[$i])) {
+            ++$i;
+        }
+
+        return $i;
+    }
+
     /** @return list<mixed> */
     private static function items(mixed $value): array
     {
         DeltaDomain::check(\is_array($value) && array_is_list($value) && \count($value) <= self::MAX_LIST_ITEMS, 'list');
 
         return $value;
-    }
-
-    /** @param list<mixed> $items */
-    private static function listBytes(array $items): string
-    {
-        $bytes = self::canonical($items);
-        DeltaDomain::check(\strlen($bytes) <= self::MAX_FIELD_BYTES, 'list bytes');
-
-        return $bytes;
     }
 
     /** Preserve associative order, Unicode, slashes, floating zero and fractional types. */

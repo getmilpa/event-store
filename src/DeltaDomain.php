@@ -36,16 +36,13 @@ final class DeltaDomain
     {
         self::keys($row, self::ENVELOPE);
         self::check($row['v'] === 2 && \is_int($row['seq']), 'version or sequence');
-        $type = $row['type'];
-        self::check(\is_string($row['stream_id']) && \is_string($type), 'identity');
+        self::check(\is_string($row['stream_id']) && \is_string($row['type']), 'identity');
         self::timestamp($row['recorded_at']);
         self::domain($row, $raw);
-        $codec = $row['codec'];
-        self::check(\is_array($codec) && !array_is_list($codec), 'field map');
+        self::check(\is_array($row['codec']) && !array_is_list($row['codec']), 'field map');
         self::check(\is_array($row['payload']) && !array_is_list($row['payload']), 'payload map');
-        if (isset($policy[$type])) {
-            $declared = array_fill_keys($policy[$type], true);
-            self::keys($codec, array_keys(array_intersect_key($row['payload'], $declared)));
+        if (isset($policy[$row['type']])) {
+            self::keys($row['codec'], array_keys(array_intersect_key($row['payload'], array_flip($policy[$row['type']]))));
         }
     }
 
@@ -86,13 +83,9 @@ final class DeltaDomain
             return 0;
         }
         self::check(array_is_list($value) === \is_array($json), 'ambiguous object');
-        $members = \is_object($json) ? \count($value) : 0;
-        $children = (array) $json;
-        foreach ($value as $key => $child) {
-            $members += self::members($child, $children[$key]);
-        }
 
-        return $members;
+        return (\is_object($json) ? \count($value) : 0)
+            + array_sum(array_map(self::members(...), $value, (array) $json));
     }
 
     /**
@@ -102,8 +95,7 @@ final class DeltaDomain
      */
     private static function physicalMembers(string $raw): int
     {
-        $tokens = str_replace(['\\\\', '\\"'], '', $raw);
-        $count = preg_match_all('~"[^"]*+"(?:\s*+:|(*SKIP)(*F))~', $tokens);
+        $count = preg_match_all('~"[^"]*+"(?:\s*+:|(*SKIP)(*F))~', str_replace(['\\\\', '\\"'], '', $raw));
 
         return $count !== false ? $count : throw new CorruptEventException('Invalid event members.');
     }

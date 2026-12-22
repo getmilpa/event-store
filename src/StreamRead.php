@@ -121,9 +121,7 @@ final class StreamRead
         $this->maxSeq = max($this->maxSeq, (int) ($row['seq'] ?? 0));
         if ($this->streamId !== null && ($row['stream_id'] ?? null) === $this->streamId) {
             $event = $this->payloads->decode($row, $this->omitted);
-            if ($this->events !== [] && $event->seq < $this->events[array_key_last($this->events)]->seq) {
-                $this->ordered = false;
-            }
+            $this->ordered = $this->ordered && $event->seq >= ($this->events[\count($this->events) - 1]->seq ?? \PHP_INT_MIN);
             $this->events[] = $event;
         }
     }

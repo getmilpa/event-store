@@ -39,8 +39,7 @@ final readonly class DeltaWriter
         if (!$this->writeV2) {
             $line = json_encode($event->toArray(), \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES);
             // Only appendNext supplies the uncached read of a valid final row without a newline.
-            $separator = $read?->complete() === false ? "\n" : '';
-            self::write($handle, $stat['size'], $separator . $line . "\n");
+            self::write($handle, $stat['size'], $read?->complete() === false ? "\n{$line}\n" : "{$line}\n");
 
             return $read?->complete() ? $read : null;
         }
@@ -54,8 +53,7 @@ final readonly class DeltaWriter
         $raw = $codec->encode($event, $read !== null && $event->seq > $read->maxSeq()) . "\n";
         $row = $codec->decode($raw) ?? throw new CorruptEventException('Unable to recover the encoded event.');
 
-        $separator = $read === null && !self::terminated($handle) ? "\n" : '';
-        self::write($handle, $stat['size'], $separator . $raw);
+        self::write($handle, $stat['size'], $read === null && !self::terminated($handle) ? "\n" . $raw : $raw);
         $read?->advance($raw);
         $read?->accept($row);
 
