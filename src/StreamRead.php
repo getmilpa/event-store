@@ -70,22 +70,19 @@ final class StreamRead
      */
     public function resume($handle, array|false $stat): bool
     {
-        if (!$stat || !$this->stat) {
-            return false;
-        }
-        if ($stat['dev'] !== $this->stat['dev'] || $stat['ino'] !== $this->stat['ino'] || $stat['size'] < $this->offset) {
+        if (!$stat || !$this->stat || $stat['size'] < $this->offset
+            || $stat['dev'] !== $this->stat['dev'] || $stat['ino'] !== $this->stat['ino']) {
             return false;
         }
 
-        if ($this->lastLength === 0) {
-            return true;
-        }
         // A wrapper may return less than a whole line in one fread, even before EOF.
         $hash = hash_init('xxh128');
 
-        return fseek($handle, $this->offset - $this->lastLength) === 0
+        return $this->lastLength === 0 || (
+            fseek($handle, $this->offset - $this->lastLength) === 0
             && hash_update_stream($hash, $handle, $this->lastLength) === $this->lastLength
-            && hash_final($hash) === $this->lastHash;
+            && hash_final($hash) === $this->lastHash
+        );
     }
 
     /**
@@ -145,14 +142,12 @@ final class StreamRead
     public function events(?string $omit = null): array
     {
         if (!$this->ordered) {
-            usort($this->events, static fn (Event $a, Event $b): int => $a->seq <=> $b->seq);
+            $this->events = ReadPayloads::ordered($this->events);
             $this->ordered = true;
         }
 
-        if ($omit !== null && $this->omitted === null) {
-            return array_map(static fn (Event $event): Event => ReadPayloads::project($event, $omit), $this->events);
-        }
-
-        return $this->events;
+        return $omit !== null && $this->omitted === null
+            ? array_map(static fn (Event $event): Event => ReadPayloads::project($event, $omit), $this->events)
+            : $this->events;
     }
 }

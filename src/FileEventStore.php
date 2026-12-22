@@ -75,8 +75,7 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
             throw new \RuntimeException("Unable to create event store directory: {$dir}");
         }
 
-        $writer = new DeltaWriter($this->deltaLists, $this->writeV2);
-        return $this->locked(LOCK_EX, function ($handle) use ($writer, $entry): Event {
+        return $this->locked(LOCK_EX, function ($handle) use ($entry): Event {
             $read = $this->last;
             if ($entry instanceof \Closure) {
                 if (!rewind($handle)) {
@@ -86,7 +85,7 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
                 $entry = $entry($read->maxSeq() + 1);
             }
             $this->last = null;
-            $this->last = $writer->append($handle, $entry, $read);
+            $this->last = (new DeltaWriter($this->deltaLists, $this->writeV2))->append($handle, $entry, $read);
 
             return $entry;
         });
@@ -124,7 +123,7 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
     {
         return $this->locked(LOCK_SH, function ($handle) use ($streamId, $type): ?Event {
             $reader = new ReadPayloads([], $this->deltaLists);
-            foreach ($this->rows($handle, $reader->codec) as $row) {
+            foreach ($reader->rows($handle) as $row) {
                 if (($row['stream_id'] ?? null) === $streamId && ($row['type'] ?? null) === $type) {
                     return $reader->decode($row, null);
                 }
@@ -152,17 +151,7 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
      */
     public function streams(): array
     {
-        return $this->locked(LOCK_SH, function ($handle): array {
-            $ids = [];
-            $reader = new ReadPayloads([], $this->deltaLists);
-            foreach ($this->rows($handle, $reader->codec) as $row) {
-                $id = $reader->decode($row, null)->streamId;
-                // Prefix the key so PHP cannot coerce a numeric string to an integer.
-                $ids[':' . $id] = $id;
-            }
-
-            return array_values($ids);
-        }) ?? [];
+        return $this->locked(LOCK_SH, (new ReadPayloads([], $this->deltaLists))->ids(...)) ?? [];
     }
 
     /**
@@ -202,13 +191,8 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
     {
         return $this->locked(LOCK_SH, function ($handle) use ($omit): array {
             $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
-            $streams = [];
-            foreach ($this->rows($handle, $payloads->codec) as $row) {
-                $event = $payloads->decode($row, $omit);
-                $streams[$event->streamId][] = $event;
-            }
 
-            return array_map(ReadPayloads::ordered(...), $streams);
+            return $payloads->listing($handle, $omit);
         }) ?? [];
     }
 
@@ -239,34 +223,12 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
             $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
             $read = new StreamRead($stat, $streamId, $payloads, $payloads->omission($omit));
         }
-        foreach ($this->rows($handle, $read->payloads->codec, $read) as $row) {
+        foreach ($read->payloads->rows($handle, $read) as $row) {
             $read->accept($row);
         }
         $this->last = $read->complete() ? $read : null;
 
         return $read;
-    }
-
-    /**
-     * Decode one physical line at a time. Only a reader that visits the whole tail can remember
-     * the position. In particular, an early return from first() leaves the shared read untouched.
-     *
-     * @param resource $handle
-     *
-     * @return \Generator<int, array<string, mixed>>
-     */
-    private function rows($handle, DeltaCodec $codec, ?StreamRead $read = null): \Generator
-    {
-        while (($raw = fgets($handle)) !== false) {
-            $read?->advance($raw);
-            $row = $codec->decode($raw);
-            if ($row !== null) {
-                yield $row;
-            }
-        }
-        if (!feof($handle)) {
-            throw new \RuntimeException('Unable to complete event log read.');
-        }
     }
 
     /**

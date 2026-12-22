@@ -192,6 +192,57 @@ final class DeltaCodecTest extends TestCase
         self::assertSame(['stream_id', 'type', 'payload', 'seq', 'recorded_at'], array_keys($row));
     }
 
+    public function testDigestIncludesSignsTypesAndObjectOrderInEverySpan(): void
+    {
+        $prefix = [-0.0, '1'];
+        $suffix = [['b' => 1, 'a' => 0.0]];
+        $middle = ['α/雪', 1, 0.0];
+        $before = [...$prefix, ...$suffix];
+        $after = [...$prefix, ...$middle, ...$suffix];
+        $delta = self::delta();
+        $delta['codec']['items'] = [
+            'base_sha256' => self::digest($before),
+            'prefix' => 2,
+            'middle' => $middle,
+            'result_sha256' => self::digest($after),
+        ] + $delta['codec']['items'];
+
+        $codec = new DeltaCodec();
+        $codec->decode(self::json(self::literal($before)));
+        $restored = $codec->decode(self::json($delta));
+        self::assertSame(self::json($after), self::json($restored['payload']['items']));
+
+        foreach ([0 => 0.0, 1 => 1, 3 => '1', 4 => -0.0, 5 => ['a' => 0.0, 'b' => 1]] as $slot => $replacement) {
+            $wrong = $after;
+            $wrong[$slot] = $replacement;
+            $delta['codec']['items']['result_sha256'] = self::digest($wrong);
+            $codec->decode(self::json(self::literal($before)));
+            try {
+                $codec->decode(self::json($delta));
+                self::fail('Accepted a different canonical value.');
+            } catch (CorruptEventException $error) {
+                self::assertSame('Invalid event list digest.', $error->getMessage());
+            }
+        }
+    }
+
+    public function testEscapedQuotesAndColonsCannotMaskDuplicateNamesInsideAList(): void
+    {
+        $codec = new DeltaCodec();
+        foreach (range(0, 12) as $slashes) {
+            $value = str_repeat('\\', $slashes) . '":":' . str_repeat('\\', $slashes);
+            $literal = self::literal([[$value => $value, 'key' => 1]]);
+            $raw = self::json($literal);
+            self::assertSame($literal['payload'], $codec->decode($raw)['payload']);
+            try {
+                $codec->decode(str_replace('"key":1', '"k\u0065y" : 0, "key":1', $raw));
+                self::fail('Accepted a duplicate member.');
+            } catch (CorruptEventException $error) {
+                self::assertSame('Invalid event duplicate member.', $error->getMessage());
+            }
+        }
+    }
+
     public function testOnlyTheLastPhysicalBaseCanBeUsedEvenWhenItsSequenceIsLower(): void
     {
         $codec = new DeltaCodec();

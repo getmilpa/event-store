@@ -47,6 +47,65 @@ final class ReadPayloads
     }
 
     /**
+     * Decode one physical line at a time. Only a reader that visits the whole tail can remember
+     * the position. In particular, an early return from first() leaves the shared read untouched.
+     *
+     * @param resource $handle
+     *
+     * @return \Generator<int, array<string, mixed>>
+     */
+    public function rows($handle, ?StreamRead $read = null): \Generator
+    {
+        while (($raw = fgets($handle)) !== false) {
+            $read?->advance($raw);
+            $row = $this->codec->decode($raw);
+            if ($row !== null) {
+                yield $row;
+            }
+        }
+        if (!feof($handle)) {
+            throw new \RuntimeException('Unable to complete event log read.');
+        }
+    }
+
+    /**
+     * Discover streams without keeping their bodies. A prefix prevents PHP from
+     * changing numeric stream names into integer keys.
+     *
+     * @param resource $handle
+     *
+     * @return list<string>
+     */
+    public function ids($handle): array
+    {
+        $ids = [];
+        foreach ($this->rows($handle) as $row) {
+            $id = $this->decode($row, null)->streamId;
+            $ids[':' . $id] = $id;
+        }
+
+        return array_values($ids);
+    }
+
+    /**
+     * Collect one bucket per stream before a stable sort, projecting only when requested.
+     *
+     * @param resource $handle
+     *
+     * @return array<string, list<Event>>
+     */
+    public function listing($handle, ?string $omit): array
+    {
+        $streams = [];
+        foreach ($this->rows($handle) as $row) {
+            $event = $this->decode($row, $omit);
+            $streams[$event->streamId][] = $event;
+        }
+
+        return array_map(self::ordered(...), $streams);
+    }
+
+    /**
      * Stable per-stream replay. Imports can arrive out of order or share a sequence.
      *
      * @param array<int, Event> $events
@@ -63,11 +122,7 @@ final class ReadPayloads
     /** A cold projection retains no historical bodies for types with a delta policy. */
     public function omission(?string $type): ?string
     {
-        if ($type === null || isset($this->deltaLists[$type])) {
-            return $type;
-        }
-
-        return ($this->fields[$type] ?? []) === [] ? $type : null;
+        return $type === null || isset($this->deltaLists[$type]) || empty($this->fields[$type]) ? $type : null;
     }
 
     /**
@@ -79,16 +134,12 @@ final class ReadPayloads
     public function decode(array $row, ?string $omit): Event
     {
         $event = self::event($row);
-        if ($event->type === $omit) {
-            return self::project($event, $omit);
-        }
-        $fields = $this->fields[$event->type] ?? [];
-        if ($fields === []) {
-            return $event;
+        if ($event->type === $omit || empty($this->fields[$event->type])) {
+            return $omit === null ? $event : self::project($event, $omit);
         }
 
         $payload = $event->payload;
-        foreach ($fields as $field) {
+        foreach ($this->fields[$event->type] as $field) {
             $values = $payload[$field] ?? null;
             if (\is_array($values) && array_is_list($values)) {
                 $payload[$field] = array_map(
@@ -109,8 +160,9 @@ final class ReadPayloads
      */
     private static function event(array $row): Event
     {
-        if (!\is_string($row['stream_id'] ?? null) || !\is_string($row['type'] ?? null)
-            || !\is_array($row['payload'] ?? null) || !\is_int($row['seq'] ?? null)) {
+        if (!isset($row['stream_id'], $row['type'], $row['payload'], $row['seq'])
+            || !\is_string($row['stream_id']) || !\is_string($row['type'])
+            || !\is_array($row['payload']) || !\is_int($row['seq'])) {
             throw new \TypeError('Invalid event identity, payload or sequence.');
         }
 
