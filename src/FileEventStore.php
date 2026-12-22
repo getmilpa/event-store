@@ -75,13 +75,12 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
             throw new \RuntimeException("Unable to create event store directory: {$dir}");
         }
 
-        return $this->locked(LOCK_EX, function ($handle) use ($entry): Event {
+        return $this->access(LOCK_EX, function ($handle) use ($entry): Event {
+            flock($handle, LOCK_EX) ?: throw new \RuntimeException("Unable to lock event store file: {$this->path}");
             $read = $this->last;
             if ($entry instanceof \Closure) {
-                if (!rewind($handle)) {
-                    throw new \RuntimeException("Unable to read the locked event store: {$this->path}");
-                }
-                $read = $this->scan($handle, null, null);
+                rewind($handle) ?: throw new \RuntimeException("Unable to read the locked event store: {$this->path}");
+                $read = $this->scan($handle, null, null, true);
                 $entry = $entry($read->maxSeq() + 1);
             }
             $this->last = null;
@@ -121,9 +120,9 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
      */
     public function first(string $streamId, string $type): ?Event
     {
-        return $this->locked(LOCK_SH, function ($handle) use ($streamId, $type): ?Event {
+        return $this->access(LOCK_SH, function ($handle) use ($streamId, $type): ?Event {
             $reader = new ReadPayloads([], $this->deltaLists);
-            foreach ($reader->rows($handle) as $row) {
+            foreach ($reader->rows(LogSnapshot::lines($handle, $this->path, first: true)) as $row) {
                 if (($row['stream_id'] ?? null) === $streamId && ($row['type'] ?? null) === $type) {
                     return $reader->decode($row, null);
                 }
@@ -151,7 +150,8 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
      */
     public function streams(): array
     {
-        return $this->locked(LOCK_SH, (new ReadPayloads([], $this->deltaLists))->ids(...)) ?? [];
+        return $this->access(LOCK_SH, fn ($handle): array => (new ReadPayloads([], $this->deltaLists))
+            ->ids(LogSnapshot::lines($handle, $this->path))) ?? [];
     }
 
     /**
@@ -189,11 +189,8 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
      */
     private function grouped(?string $omit): array
     {
-        return $this->locked(LOCK_SH, function ($handle) use ($omit): array {
-            $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
-
-            return $payloads->listing($handle, $omit);
-        }) ?? [];
+        return $this->access(LOCK_SH, fn ($handle): array => (new ReadPayloads($this->internLists, $this->deltaLists))
+            ->listing(LogSnapshot::lines($handle, $this->path), $omit)) ?? [];
     }
 
     /**
@@ -203,17 +200,17 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
      */
     private function read(?string $streamId, ?string $omit = null): ?StreamRead
     {
-        return $this->locked(LOCK_SH, fn ($handle): StreamRead => $this->scan($handle, $streamId, $omit));
+        return $this->access(LOCK_SH, fn ($handle): StreamRead => $this->scan($handle, $streamId, $omit));
     }
 
     /**
-     * Advance the cursor under the caller's lock, including events from other streams.
+     * Verify the cursor under lock, then consume the bounded tail. Only writers retain the lock.
      *
      * @param resource $handle
      */
-    private function scan($handle, ?string $streamId, ?string $omit): StreamRead
+    private function scan($handle, ?string $streamId, ?string $omit, bool $writing = false): StreamRead
     {
-        $stat = fstat($handle);
+        $stat = fstat($handle) ?: throw new \RuntimeException('Unable to measure the event log.');
         $read = $this->last;
         $this->last = null;
         if (!$read?->serves($streamId, $omit) || !$read->resume($handle, $stat)) {
@@ -223,7 +220,8 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
             $payloads = new ReadPayloads($this->internLists, $this->deltaLists);
             $read = new StreamRead($stat, $streamId, $payloads, $payloads->omission($omit));
         }
-        foreach ($read->payloads->rows($handle, $read) as $row) {
+        $lines = LogSnapshot::lines($handle, $writing ? null : $this->path, $stat);
+        foreach ($read->payloads->rows($lines, $read) as $row) {
             $read->accept($row);
         }
         $this->last = $read->complete() ? $read : null;
@@ -232,8 +230,8 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
     }
 
     /**
-     * Hold one lock for the entire operation, including identity checks and early returns.
-     * Only append can create a missing log. The handle never escapes the callback.
+     * A reader waits for a committing writer, then releases its lock at the snapshot boundary.
+     * Only append can create a missing file. Closing the handle also releases any lock still held.
      *
      * @template T
      *
@@ -242,7 +240,7 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
      *
      * @return ($mode is \LOCK_EX ? T : T|null)
      */
-    private function locked(int $mode, \Closure $operation): mixed
+    private function access(int $mode, \Closure $operation): mixed
     {
         if ($mode === LOCK_SH && !is_file($this->path)) {
             $this->last = null;
@@ -250,16 +248,11 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
             return null;
         }
 
-        $handle = fopen($this->path, $mode === LOCK_EX ? 'a+' : 'r');
-        if ($handle === false) {
-            $this->last = null;
-
-            throw new \RuntimeException("Unable to open event store file: {$this->path}");
-        }
-
         try {
-            if (!flock($handle, $mode)) {
-                throw new \RuntimeException("Unable to lock event store file: {$this->path}");
+            $handle = fopen($this->path, $mode === LOCK_EX ? 'a+' : 'r')
+                ?: throw new \RuntimeException("Unable to open event store file: {$this->path}");
+            if ($mode === LOCK_SH) {
+                flock($handle, LOCK_SH) ?: throw new \RuntimeException("Unable to lock event store file: {$this->path}");
             }
 
             return $operation($handle);
@@ -268,8 +261,9 @@ final class FileEventStore implements SequentialAppendInterface, FirstEventInter
 
             throw $error;
         } finally {
-            flock($handle, LOCK_UN);
-            fclose($handle);
+            if (isset($handle)) {
+                fclose($handle);
+            }
         }
     }
 }

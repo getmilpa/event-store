@@ -50,54 +50,50 @@ final class ReadPayloads
      * Decode one physical line at a time. Only a reader that visits the whole tail can remember
      * the position. In particular, an early return from first() leaves the shared read untouched.
      *
-     * @param resource $handle
+     * @param iterable<string> $lines
      *
      * @return \Generator<int, array<string, mixed>>
      */
-    public function rows($handle, ?StreamRead $read = null): \Generator
+    public function rows(iterable $lines, ?StreamRead $read = null): \Generator
     {
-        while (($raw = fgets($handle)) !== false) {
+        foreach ($lines as $raw) {
             $read?->advance($raw);
             $row = $this->codec->decode($raw);
             if ($row !== null) {
                 yield $row;
             }
         }
-        if (!feof($handle)) {
-            throw new \RuntimeException('Unable to complete event log read.');
-        }
     }
 
     /**
-     * Discover streams without keeping their bodies. A prefix prevents PHP from
-     * changing numeric stream names into integer keys.
+     * Discover streams without keeping their bodies. Return numeric keys as their
+     * original strings, preserving distinct forms such as 7 and 07.
      *
-     * @param resource $handle
+     * @param iterable<string> $lines
      *
      * @return list<string>
      */
-    public function ids($handle): array
+    public function ids(iterable $lines): array
     {
         $ids = [];
-        foreach ($this->rows($handle) as $row) {
-            $id = $this->decode($row, null)->streamId;
-            $ids[':' . $id] = $id;
+        foreach ($this->rows($lines) as $row) {
+            $ids[$this->decode($row, null)->streamId] = true;
         }
 
-        return array_values($ids);
+        return array_map('strval', array_keys($ids));
     }
 
     /**
      * Collect one bucket per stream before a stable sort, projecting only when requested.
      *
-     * @param resource $handle
+     * @param iterable<string> $lines
      *
      * @return array<string, list<Event>>
      */
-    public function listing($handle, ?string $omit): array
+    public function listing(iterable $lines, ?string $omit): array
     {
         $streams = [];
-        foreach ($this->rows($handle) as $row) {
+        foreach ($this->rows($lines) as $row) {
             $event = $this->decode($row, $omit);
             $streams[$event->streamId][] = $event;
         }
