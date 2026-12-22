@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/getmilpa/event-store/compare/v0.7.1...v0.7.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **event-store:** release shared locks before replaying a bounded log ([#30](https://github.com/getmilpa/event-store/issues/30)) ([ef69bce](https://github.com/getmilpa/event-store/commit/ef69bcecbd1de40ea14f9c7e7ccca2d63a97d065))
+
 ## [0.7.0](https://github.com/getmilpa/event-store/compare/v0.6.0...v0.7.0) (2026-12-20)
 
 
