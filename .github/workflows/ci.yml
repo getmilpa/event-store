@@ -46,7 +46,28 @@ jobs:
           composer licenses --no-dev --format=json | php -r '$d=json_decode(stream_get_contents(STDIN),true)?:[];$allow="~^(MIT|BSD-[0-9].*|Apache-2\\.0|ISC)$~";$bad=[];foreach(($d["dependencies"]??[]) as $n=>$i){$ls=(array)($i["license"]??[]);if($ls===[]){$bad[]="$n: (none declared)";continue;}$ok=false;foreach($ls as $l){if(preg_match($allow,(string)$l)){$ok=true;break;}}if(!$ok)$bad[]="$n: ".implode(" OR ",$ls);}if($bad){fwrite(STDERR,"Disallowed dependency licenses (only MIT/BSD/Apache-2.0/ISC allowed):\n- ".implode("\n- ",$bad)."\n");exit(1);}echo "license gate ok: ".count($d["dependencies"]??[])." runtime deps, each offered under MIT/BSD/Apache-2.0/ISC\n";'
 
       - name: PHP syntax
-        run: find src tests tools -name '*.php' -print0 | xargs -0 -n1 php -l >/dev/null
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          # Match each PHP 8.3+ success line to its path so even a short batch exiting 0 fails.
+          find src tests tools -name '*.php' -fprint0 "$work/files" \
+            -fprintf "$work/expected" 'No syntax errors detected in %p\n'
+          mapfile -d '' -t files < "$work/files"
+          if (( ${#files[@]} == 0 )); then
+            echo 'No PHP files found' >&2
+            exit 1
+          fi
+
+          batch=64
+          status=0
+          for ((i = 0; i < ${#files[@]}; i += batch)); do
+            php -l "${files[@]:i:batch}" || status=$?
+          done > "$work/actual"
+          diff -u "$work/expected" "$work/actual"
+          echo "Checked ${#files[@]} PHP files"
+          exit "$status"
 
       - name: Code style (family standard, php-cs-fixer dry-run)
         env:
