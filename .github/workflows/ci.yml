@@ -69,13 +69,32 @@ jobs:
           echo "Checked ${#files[@]} PHP files"
           exit "$status"
 
-      - name: Code style (family standard, php-cs-fixer dry-run)
-        env:
-          PHP_CS_FIXER_IGNORE_ENV: 1
-        run: vendor/bin/php-cs-fixer fix --dry-run --diff
+      - name: Code style (family standard, php-cs-fixer dry-run) and PHPStan
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs=$(mktemp -d)
+          trap 'rm -rf -- "$logs"' EXIT
+          PHP_CS_FIXER_IGNORE_ENV=1 vendor/bin/php-cs-fixer fix --dry-run --diff >"$logs/style" 2>&1 &
+          style_pid=$!
+          vendor/bin/phpstan analyse src --no-progress >"$logs/stan" 2>&1 &
+          stan_pid=$!
 
-      - name: PHPStan
-        run: vendor/bin/phpstan analyse src --no-progress
+          # Always collect both results before reporting either failure.
+          style_rc=0
+          stan_rc=0
+          wait "$style_pid" || style_rc=$?
+          wait "$stan_pid" || stan_rc=$?
+          echo "::group::php-cs-fixer (exit $style_rc)"
+          cat "$logs/style"
+          printf '\n::endgroup::\n'
+          echo "::group::PHPStan (exit $stan_rc)"
+          cat "$logs/stan"
+          printf '\n::endgroup::\n'
+          if (( style_rc != 0 )); then
+            exit "$style_rc"
+          fi
+          exit "$stan_rc"
 
       - name: PHPUnit + coverage floor
         env:
